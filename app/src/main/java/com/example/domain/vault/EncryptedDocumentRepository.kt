@@ -1478,6 +1478,7 @@ class EncryptedDocumentRepository(
     private fun syncParentDirectoryAfterMutation(operation: String, directory: File) {
         try {
             journalDirectorySyncer(directory)
+            clearJournalDurabilityWarning()
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Exception) {
@@ -1501,6 +1502,16 @@ class EncryptedDocumentRepository(
                 "Recovery journal $operation completed, but parent directory synchronization failed; durability is uncertain.",
                 e
             )
+        }
+    }
+
+    private fun clearJournalDurabilityWarning() {
+        _inMemoryRecoveryWarnings.update { list ->
+            list.filterNot {
+                it.kind == RECOVERY_KIND_JOURNAL &&
+                    it.stagedName == DELETION_RECOVERY_JOURNAL_NAME &&
+                    it.status == RECOVERY_STATUS_DURABILITY_UNCERTAIN
+            }
         }
     }
 

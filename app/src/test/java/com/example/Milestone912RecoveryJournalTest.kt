@@ -482,4 +482,169 @@ class Milestone912RecoveryJournalTest {
             repo.pendingRecoveryIssues.value.map { it.stagedName }
         )
     }
+
+    // 13. Failed dir sync creates a DURABILITY_UNCERTAIN warning; successful replacement + sync clears it
+    @Test
+    fun test13_successfulReplacementRetry_clearsDurabilityWarning() {
+        val repo = buildRepo()
+        val item = entry(".deleting_retry_replace_${UUID.randomUUID()}")
+
+        failDirectorySync.set(true)
+        assertTrue(repo.upsertRecoveryJournalEntry(item).isFailure)
+        assertTrue(
+            repo.inMemoryRecoveryWarnings.value.any {
+                it.kind == EncryptedDocumentRepository.RECOVERY_KIND_JOURNAL &&
+                    it.status == EncryptedDocumentRepository.RECOVERY_STATUS_DURABILITY_UNCERTAIN
+            }
+        )
+
+        failDirectorySync.set(false)
+        assertTrue(repo.upsertRecoveryJournalEntry(item).isSuccess)
+        assertTrue(
+            "Successful replacement + dir sync must clear stale DURABILITY_UNCERTAIN warning",
+            repo.inMemoryRecoveryWarnings.value.isEmpty()
+        )
+        assertEquals(listOf(item.stagedName), repo.pendingRecoveryIssues.value.map { it.stagedName })
+    }
+
+    // 14. Failed dir sync on deletion creates warning; subsequent successful deletion + sync clears it
+    @Test
+    fun test14_successfulDeletionRetry_clearsDurabilityWarning() {
+        val repo = buildRepo()
+        val item = entry(".deleting_retry_delete_${UUID.randomUUID()}")
+        assertTrue(repo.upsertRecoveryJournalEntry(item).isSuccess)
+
+        failDirectorySync.set(true)
+        assertTrue(repo.removeRecoveryJournalEntry(item.stagedName).isFailure)
+        assertTrue(
+            repo.inMemoryRecoveryWarnings.value.any {
+                it.kind == EncryptedDocumentRepository.RECOVERY_KIND_JOURNAL &&
+                    it.status == EncryptedDocumentRepository.RECOVERY_STATUS_DURABILITY_UNCERTAIN
+            }
+        )
+
+        // Recreate via direct file write with valid content so removal exercises deletion + dir sync directly
+        // without clearing the warning during an intermediate upsert.
+        journalFile().writeText(
+            """[{"kind":"${item.kind}","profileId":"${item.profileId}","stagedName":"${item.stagedName}","expectedOriginalName":"${item.expectedOriginalName}","status":"${item.status}","detail":"retry"}]""",
+            StandardCharsets.UTF_8
+        )
+
+        failDirectorySync.set(false)
+        assertTrue(repo.removeRecoveryJournalEntry(item.stagedName).isSuccess)
+        assertTrue(
+            "Successful deletion + dir sync must clear stale DURABILITY_UNCERTAIN warning",
+            repo.inMemoryRecoveryWarnings.value.isEmpty()
+        )
+        assertTrue(repo.pendingRecoveryIssues.value.isEmpty())
+        assertFalse(journalFile().exists())
+    }
+
+    // 15. Failed retry (move or sync) and cancellation do NOT clear the DURABILITY_UNCERTAIN warning
+    @Test
+    fun test15_failedRetryAndCancellation_doNotClearDurabilityWarning() {
+        val repo = buildRepo()
+        val item = entry(".deleting_keep_warning_${UUID.randomUUID()}")
+
+        failDirectorySync.set(true)
+        assertTrue(repo.upsertRecoveryJournalEntry(item).isFailure)
+        assertEquals(1, repo.inMemoryRecoveryWarnings.value.size)
+
+        // Failed atomic move retry must keep the warning.
+        failDirectorySync.set(false)
+        blockJournalMove.set(true)
+        assertTrue(repo.upsertRecoveryJournalEntry(item).isFailure)
+        assertTrue(
+            "Failed atomic-move retry must NOT clear DURABILITY_UNCERTAIN warning",
+            repo.inMemoryRecoveryWarnings.value.any {
+                it.status == EncryptedDocumentRepository.RECOVERY_STATUS_DURABILITY_UNCERTAIN
+            }
+        )
+
+        // Failed directory sync retry must keep the warning.
+        blockJournalMove.set(false)
+        failDirectorySync.set(true)
+        assertTrue(repo.upsertRecoveryJournalEntry(item).isFailure)
+        assertTrue(
+            "Failed dir-sync retry must NOT clear DURABILITY_UNCERTAIN warning",
+            repo.inMemoryRecoveryWarnings.value.any {
+                it.status == EncryptedDocumentRepository.RECOVERY_STATUS_DURABILITY_UNCERTAIN
+            }
+        )
+
+        // Cancellation during directory sync must keep the warning.
+        failDirectorySync.set(false)
+        cancelDirectorySync.set(true)
+        try {
+            repo.upsertRecoveryJournalEntry(item)
+            fail("Expected CancellationException to propagate")
+        } catch (_: CancellationException) {
+            // Expected
+        }
+        assertTrue(
+            "Cancellation during retry must NOT clear DURABILITY_UNCERTAIN warning",
+            repo.inMemoryRecoveryWarnings.value.any {
+                it.status == EncryptedDocumentRepository.RECOVERY_STATUS_DURABILITY_UNCERTAIN
+            }
+        )
+    }
+
+    // 16. Clearing DURABILITY_UNCERTAIN leaves unrelated recovery warnings untouched
+    @Test
+    fun test16_clearingDurabilityWarning_preservesUnrelatedRecoveryWarnings() = runBlocking {
+        val repo = buildRepo()
+        val reg = authRepo.registerProfile(sampleDetails("Unrelated", "Warning"), "334455".toCharArray()).getOrThrow()
+        val bytes = "DATA".toByteArray(StandardCharsets.UTF_8)
+        val tmp = File(tempRoot, "unrelated.pdf").apply { writeBytes(bytes) }
+        repo.importAndSaveDocument(
+            reg.profileId, "Doc", DocumentCategory.IDENTITY, DocumentType.PASSPORT,
+            "P2", null, null, "", context.contentResolver,
+            PickedDocumentDraft(Uri.fromFile(tmp), "unrelated.pdf", "application/pdf", bytes.size.toLong())
+        ).getOrThrow()
+
+        // Create an unrelated RECOVERY_KIND_PROFILE_STAGED warning in memory via failed rollback + blocked journal move.
+        cancelDuringTx.set(true)
+        failRestoreRename.set(true)
+        blockJournalMove.set(true)
+        try {
+            repo.deleteProfileWithReport(reg.profileId)
+        } catch (_: CancellationException) {
+            // Expected
+        }
+        assertEquals(1, repo.inMemoryRecoveryWarnings.value.size)
+        val unrelated = repo.inMemoryRecoveryWarnings.value.single()
+        assertEquals(EncryptedDocumentRepository.RECOVERY_KIND_PROFILE_STAGED, unrelated.kind)
+
+        // Now trigger a DURABILITY_UNCERTAIN warning on the journal.
+        cancelDuringTx.set(false)
+        failRestoreRename.set(false)
+        blockJournalMove.set(false)
+        failDirectorySync.set(true)
+        val item = entry(".deleting_other_${UUID.randomUUID()}", profileId = "prof_other")
+        assertTrue(repo.upsertRecoveryJournalEntry(item).isFailure)
+        assertEquals(2, repo.inMemoryRecoveryWarnings.value.size)
+
+        // Successful replacement + dir sync clears ONLY the DURABILITY_UNCERTAIN warning.
+        failDirectorySync.set(false)
+        assertTrue(repo.upsertRecoveryJournalEntry(item).isSuccess)
+        assertEquals(1, repo.inMemoryRecoveryWarnings.value.size)
+        assertEquals(unrelated, repo.inMemoryRecoveryWarnings.value.single())
+
+        // Repeat with deletion: trigger durability warning, then succeed deletion + dir sync.
+        failDirectorySync.set(true)
+        assertTrue(repo.removeRecoveryJournalEntry(item.stagedName).isFailure)
+        assertEquals(2, repo.inMemoryRecoveryWarnings.value.size)
+
+        journalFile().writeText(
+            """[{"kind":"${item.kind}","profileId":"${item.profileId}","stagedName":"${item.stagedName}","expectedOriginalName":"${item.expectedOriginalName}","status":"${item.status}","detail":"retry"}]""",
+            StandardCharsets.UTF_8
+        )
+        failDirectorySync.set(false)
+        assertTrue(repo.removeRecoveryJournalEntry(item.stagedName).isSuccess)
+        assertEquals(
+            "Unrelated profile recovery warning must remain untouched",
+            listOf(unrelated),
+            repo.inMemoryRecoveryWarnings.value
+        )
+    }
 }
