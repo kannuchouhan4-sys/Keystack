@@ -17,8 +17,13 @@ import com.example.security.ProfileKeyManager
 import com.example.security.VaultCryptoEngine
 import com.example.security.VaultCryptoException
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.charset.StandardCharsets
+import java.nio.file.CopyOption
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.StandardCopyOption
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -168,6 +173,7 @@ class EncryptedDocumentRepository(
     },
     private val fileDeleter: (File) -> Boolean = { file -> file.delete() },
     private val fileRenamer: (File, File) -> Boolean = { src, dst -> src.renameTo(dst) },
+    private val journalFileMover: (source: File, target: File) -> Unit = ::atomicReplaceJournalFile,
     private val transactionRunner: suspend (suspend () -> Unit) -> Unit = { block ->
         if (database != null) {
             database.withTransaction { block() }
@@ -185,6 +191,9 @@ class EncryptedDocumentRepository(
 
     private val _pendingRecoveryIssues = MutableStateFlow<List<DeletionRecoveryEntry>>(emptyList())
     val pendingRecoveryIssues: StateFlow<List<DeletionRecoveryEntry>> = _pendingRecoveryIssues.asStateFlow()
+
+    private val _inMemoryRecoveryWarnings = MutableStateFlow<List<DeletionRecoveryEntry>>(emptyList())
+    val inMemoryRecoveryWarnings: StateFlow<List<DeletionRecoveryEntry>> = _inMemoryRecoveryWarnings.asStateFlow()
 
     override fun observeProfiles(): Flow<List<VaultProfileSummary>> =
         profileDao.observeProfiles().map { entities ->
@@ -518,9 +527,22 @@ class EncryptedDocumentRepository(
     ) {
         if (stagedDir == null) return
         when (outcome) {
-            is DeletionRestoreOutcome.Restored -> removeRecoveryJournalEntry(stagedDir.name)
-            is DeletionRestoreOutcome.SkippedTargetExists -> upsertRecoveryJournalEntry(
-                DeletionRecoveryEntry(
+            is DeletionRestoreOutcome.Restored -> {
+                removeRecoveryJournalEntry(stagedDir.name).onFailure { err ->
+                    addInMemoryRecoveryWarning(
+                        DeletionRecoveryEntry(
+                            kind = RECOVERY_KIND_PROFILE_STAGED,
+                            profileId = profileId,
+                            stagedName = stagedDir.name,
+                            expectedOriginalName = originalDir.name,
+                            status = RECOVERY_STATUS_NEEDS_INSPECTION,
+                            detail = "Staged profile directory was restored, but clearing the recovery journal failed: ${err.message ?: "storage error"}"
+                        )
+                    )
+                }
+            }
+            is DeletionRestoreOutcome.SkippedTargetExists -> {
+                val entry = DeletionRecoveryEntry(
                     kind = RECOVERY_KIND_PROFILE_STAGED,
                     profileId = profileId,
                     stagedName = stagedDir.name,
@@ -528,9 +550,14 @@ class EncryptedDocumentRepository(
                     status = RECOVERY_STATUS_NEEDS_INSPECTION,
                     detail = "Rollback skipped because original profile directory already exists."
                 )
-            )
-            is DeletionRestoreOutcome.Failed -> upsertRecoveryJournalEntry(
-                DeletionRecoveryEntry(
+                upsertRecoveryJournalEntry(entry).onFailure { err ->
+                    addInMemoryRecoveryWarning(
+                        entry.copy(detail = "${entry.detail} (journal persistence failed: ${err.message ?: "storage error"})")
+                    )
+                }
+            }
+            is DeletionRestoreOutcome.Failed -> {
+                val entry = DeletionRecoveryEntry(
                     kind = RECOVERY_KIND_PROFILE_STAGED,
                     profileId = profileId,
                     stagedName = stagedDir.name,
@@ -538,7 +565,12 @@ class EncryptedDocumentRepository(
                     status = RECOVERY_STATUS_RESTORE_FAILED,
                     detail = "Cancellation/error rollback failed: ${outcome.reason}"
                 )
-            )
+                upsertRecoveryJournalEntry(entry).onFailure { err ->
+                    addInMemoryRecoveryWarning(
+                        entry.copy(detail = "${entry.detail} (journal persistence failed: ${err.message ?: "storage error"})")
+                    )
+                }
+            }
             DeletionRestoreOutcome.NotNeeded -> Unit
         }
     }
@@ -552,9 +584,23 @@ class EncryptedDocumentRepository(
     ) {
         if (tombstoneFile == null) return
         when (outcome) {
-            is DeletionRestoreOutcome.Restored -> removeRecoveryJournalEntry(tombstoneFile.name)
-            is DeletionRestoreOutcome.SkippedTargetExists -> upsertRecoveryJournalEntry(
-                DeletionRecoveryEntry(
+            is DeletionRestoreOutcome.Restored -> {
+                removeRecoveryJournalEntry(tombstoneFile.name).onFailure { err ->
+                    addInMemoryRecoveryWarning(
+                        DeletionRecoveryEntry(
+                            kind = RECOVERY_KIND_DOCUMENT_TOMBSTONE,
+                            profileId = profileId,
+                            documentId = documentId,
+                            stagedName = tombstoneFile.name,
+                            expectedOriginalName = originalFile.name,
+                            status = RECOVERY_STATUS_NEEDS_INSPECTION,
+                            detail = "Document tombstone was restored, but clearing the recovery journal failed: ${err.message ?: "storage error"}"
+                        )
+                    )
+                }
+            }
+            is DeletionRestoreOutcome.SkippedTargetExists -> {
+                val entry = DeletionRecoveryEntry(
                     kind = RECOVERY_KIND_DOCUMENT_TOMBSTONE,
                     profileId = profileId,
                     documentId = documentId,
@@ -563,9 +609,14 @@ class EncryptedDocumentRepository(
                     status = RECOVERY_STATUS_NEEDS_INSPECTION,
                     detail = "Rollback skipped because original document file already exists."
                 )
-            )
-            is DeletionRestoreOutcome.Failed -> upsertRecoveryJournalEntry(
-                DeletionRecoveryEntry(
+                upsertRecoveryJournalEntry(entry).onFailure { err ->
+                    addInMemoryRecoveryWarning(
+                        entry.copy(detail = "${entry.detail} (journal persistence failed: ${err.message ?: "storage error"})")
+                    )
+                }
+            }
+            is DeletionRestoreOutcome.Failed -> {
+                val entry = DeletionRecoveryEntry(
                     kind = RECOVERY_KIND_DOCUMENT_TOMBSTONE,
                     profileId = profileId,
                     documentId = documentId,
@@ -574,7 +625,12 @@ class EncryptedDocumentRepository(
                     status = RECOVERY_STATUS_RESTORE_FAILED,
                     detail = "Document tombstone rollback failed: ${outcome.reason}"
                 )
-            )
+                upsertRecoveryJournalEntry(entry).onFailure { err ->
+                    addInMemoryRecoveryWarning(
+                        entry.copy(detail = "${entry.detail} (journal persistence failed: ${err.message ?: "storage error"})")
+                    )
+                }
+            }
             DeletionRestoreOutcome.NotNeeded -> Unit
         }
     }
@@ -974,7 +1030,53 @@ class EncryptedDocumentRepository(
         val restoredDocuments = mutableListOf<String>()
         val unresolved = mutableListOf<DeletionRecoveryEntry>()
 
-        val journalEntries = readRecoveryJournal().associateBy { it.stagedName }
+        val journalLoad = readRecoveryJournalResult()
+        if (journalLoad.isFailure) {
+            val journalWarning = DeletionRecoveryEntry(
+                kind = RECOVERY_KIND_JOURNAL,
+                profileId = "",
+                stagedName = DELETION_RECOVERY_JOURNAL_NAME,
+                expectedOriginalName = DELETION_RECOVERY_JOURNAL_NAME,
+                status = RECOVERY_STATUS_NEEDS_INSPECTION,
+                detail = "Recovery journal could not be parsed; preserved untouched along with all staged artifacts for manual inspection."
+            )
+            unresolved += journalWarning
+            addInMemoryRecoveryWarning(journalWarning)
+
+            // Preserve all staged directories and document tombstones untouched when journal is unreadable.
+            val stagedDirs = listOrphanedStagedDirectories()
+            stagedDirs.forEach { dir ->
+                val parsedFolder = parseStagedProfileFolder(dir.name)
+                unresolved += DeletionRecoveryEntry(
+                    kind = RECOVERY_KIND_PROFILE_STAGED,
+                    profileId = parsedFolder.orEmpty(),
+                    stagedName = dir.name,
+                    expectedOriginalName = parsedFolder.orEmpty(),
+                    status = RECOVERY_STATUS_NEEDS_INSPECTION,
+                    detail = "Staged directory preserved untouched because the recovery journal is unreadable."
+                )
+            }
+            for (profile in profileDao.getAllProfiles()) {
+                listOrphanedDocumentTombstones(profile.profileId).forEach { tombstone ->
+                    val parsedOriginal = parseTombstoneOriginalFileName(tombstone.name).orEmpty()
+                    unresolved += DeletionRecoveryEntry(
+                        kind = RECOVERY_KIND_DOCUMENT_TOMBSTONE,
+                        profileId = profile.profileId,
+                        stagedName = tombstone.name,
+                        expectedOriginalName = parsedOriginal,
+                        status = RECOVERY_STATUS_NEEDS_INSPECTION,
+                        detail = "Document tombstone preserved untouched because the recovery journal is unreadable."
+                    )
+                }
+            }
+            return@withContext DeletionRecoveryReport(
+                restoredProfiles = emptyList(),
+                restoredDocuments = emptyList(),
+                unresolvedEntries = unresolved
+            )
+        }
+
+        val journalEntries = journalLoad.getOrThrow().associateBy { it.stagedName }
         val profiles = profileDao.getAllProfiles()
         val profilesBySanitizedFolder = profiles.groupBy { sanitizeProfileFolder(it.profileId) }
         val profilesById = profiles.associateBy { it.profileId }
@@ -1039,7 +1141,18 @@ class EncryptedDocumentRepository(
             val dir = dirsForProfile.first()
             when (val outcome = restoreStagedEntry(dir, originalDir)) {
                 is DeletionRestoreOutcome.Restored -> {
-                    removeRecoveryJournalEntry(dir.name)
+                    removeRecoveryJournalEntry(dir.name).onFailure { err ->
+                        addInMemoryRecoveryWarning(
+                            DeletionRecoveryEntry(
+                                kind = RECOVERY_KIND_PROFILE_STAGED,
+                                profileId = profileId,
+                                stagedName = dir.name,
+                                expectedOriginalName = originalDir.name,
+                                status = RECOVERY_STATUS_NEEDS_INSPECTION,
+                                detail = "Restored profile directory, but journal update failed: ${err.message ?: "storage error"}"
+                            )
+                        )
+                    }
                     restoredProfiles += profileId
                 }
                 is DeletionRestoreOutcome.SkippedTargetExists -> {
@@ -1051,7 +1164,11 @@ class EncryptedDocumentRepository(
                         status = RECOVERY_STATUS_NEEDS_INSPECTION,
                         detail = "Original profile directory already exists; staged directory left untouched."
                     )
-                    upsertRecoveryJournalEntry(entry)
+                    upsertRecoveryJournalEntry(entry).onFailure { err ->
+                        addInMemoryRecoveryWarning(
+                            entry.copy(detail = "${entry.detail} (journal persistence failed: ${err.message ?: "storage error"})")
+                        )
+                    }
                     unresolved += entry
                 }
                 is DeletionRestoreOutcome.Failed -> {
@@ -1063,7 +1180,11 @@ class EncryptedDocumentRepository(
                         status = RECOVERY_STATUS_RESTORE_FAILED,
                         detail = "Startup recovery rename failed: ${outcome.reason}"
                     )
-                    upsertRecoveryJournalEntry(entry)
+                    upsertRecoveryJournalEntry(entry).onFailure { err ->
+                        addInMemoryRecoveryWarning(
+                            entry.copy(detail = "${entry.detail} (journal persistence failed: ${err.message ?: "storage error"})")
+                        )
+                    }
                     unresolved += entry
                 }
                 DeletionRestoreOutcome.NotNeeded -> Unit
@@ -1132,7 +1253,19 @@ class EncryptedDocumentRepository(
                 val originalFile = File(profileDir, doc.encryptedFileName)
                 when (val outcome = restoreStagedEntry(tombstone, originalFile)) {
                     is DeletionRestoreOutcome.Restored -> {
-                        removeRecoveryJournalEntry(tombstone.name)
+                        removeRecoveryJournalEntry(tombstone.name).onFailure { err ->
+                            addInMemoryRecoveryWarning(
+                                DeletionRecoveryEntry(
+                                    kind = RECOVERY_KIND_DOCUMENT_TOMBSTONE,
+                                    profileId = profile.profileId,
+                                    documentId = docId,
+                                    stagedName = tombstone.name,
+                                    expectedOriginalName = doc.encryptedFileName,
+                                    status = RECOVERY_STATUS_NEEDS_INSPECTION,
+                                    detail = "Restored document tombstone, but journal update failed: ${err.message ?: "storage error"}"
+                                )
+                            )
+                        }
                         restoredDocuments += docId
                     }
                     is DeletionRestoreOutcome.SkippedTargetExists -> {
@@ -1145,7 +1278,11 @@ class EncryptedDocumentRepository(
                             status = RECOVERY_STATUS_NEEDS_INSPECTION,
                             detail = "Original encrypted file already exists; tombstone left untouched."
                         )
-                        upsertRecoveryJournalEntry(entry)
+                        upsertRecoveryJournalEntry(entry).onFailure { err ->
+                            addInMemoryRecoveryWarning(
+                                entry.copy(detail = "${entry.detail} (journal persistence failed: ${err.message ?: "storage error"})")
+                            )
+                        }
                         unresolved += entry
                     }
                     is DeletionRestoreOutcome.Failed -> {
@@ -1158,7 +1295,11 @@ class EncryptedDocumentRepository(
                             status = RECOVERY_STATUS_RESTORE_FAILED,
                             detail = "Startup tombstone recovery rename failed: ${outcome.reason}"
                         )
-                        upsertRecoveryJournalEntry(entry)
+                        upsertRecoveryJournalEntry(entry).onFailure { err ->
+                            addInMemoryRecoveryWarning(
+                                entry.copy(detail = "${entry.detail} (journal persistence failed: ${err.message ?: "storage error"})")
+                            )
+                        }
                         unresolved += entry
                     }
                     DeletionRestoreOutcome.NotNeeded -> Unit
@@ -1166,7 +1307,10 @@ class EncryptedDocumentRepository(
             }
         }
 
-        _pendingRecoveryIssues.value = unresolved
+        // Keep _pendingRecoveryIssues strictly synchronized with successfully persisted journal contents.
+        readRecoveryJournalResult().onSuccess { persisted ->
+            _pendingRecoveryIssues.value = persisted
+        }
         DeletionRecoveryReport(
             restoredProfiles = restoredProfiles,
             restoredDocuments = restoredDocuments,
@@ -1194,15 +1338,17 @@ class EncryptedDocumentRepository(
             .orEmpty()
     }
 
-    fun readRecoveryJournal(): List<DeletionRecoveryEntry> {
+    fun readRecoveryJournalResult(): Result<List<DeletionRecoveryEntry>> {
         val journalFile = File(vaultRootDir, DELETION_RECOVERY_JOURNAL_NAME)
-        if (!journalFile.exists()) return emptyList()
+        if (!journalFile.exists()) return Result.success(emptyList())
         return runCatching {
-            val arr = org.json.JSONArray(journalFile.readText(StandardCharsets.UTF_8))
+            val raw = journalFile.readText(StandardCharsets.UTF_8)
+            val arr = org.json.JSONArray(raw)
             buildList {
                 for (i in 0 until arr.length()) {
-                    val obj = arr.optJSONObject(i) ?: continue
-                    val stagedName = obj.optString("stagedName").takeIf { it.isNotBlank() } ?: continue
+                    val obj = arr.getJSONObject(i)
+                    val stagedName = obj.optString("stagedName").takeIf { it.isNotBlank() }
+                        ?: throw IOException("Recovery journal entry is missing stagedName.")
                     add(
                         DeletionRecoveryEntry(
                             kind = obj.optString("kind", ""),
@@ -1217,52 +1363,103 @@ class EncryptedDocumentRepository(
                     )
                 }
             }
-        }.getOrDefault(emptyList())
-    }
-
-    private fun upsertRecoveryJournalEntry(entry: DeletionRecoveryEntry) {
-        val updated = readRecoveryJournal().filterNot { it.stagedName == entry.stagedName } + entry
-        writeRecoveryJournal(updated)
-        _pendingRecoveryIssues.value = updated
-    }
-
-    private fun removeRecoveryJournalEntry(stagedName: String) {
-        val existing = readRecoveryJournal()
-        val updated = existing.filterNot { it.stagedName == stagedName }
-        if (updated.size != existing.size) {
-            writeRecoveryJournal(updated)
+        }.recoverCatching { err ->
+            throw IOException("Recovery journal could not be read or parsed.", err)
         }
-        _pendingRecoveryIssues.value = updated
     }
 
-    private fun writeRecoveryJournal(entries: List<DeletionRecoveryEntry>) {
-        runCatching {
-            if (!vaultRootDir.exists() && !vaultRootDir.mkdirs()) return@runCatching
-            val journalFile = File(vaultRootDir, DELETION_RECOVERY_JOURNAL_NAME)
-            if (entries.isEmpty()) {
-                if (journalFile.exists()) journalFile.delete()
-                return@runCatching
+    fun readRecoveryJournal(): List<DeletionRecoveryEntry> =
+        readRecoveryJournalResult().getOrDefault(emptyList())
+
+    internal fun upsertRecoveryJournalEntry(entry: DeletionRecoveryEntry): Result<Unit> {
+        val existingResult = readRecoveryJournalResult()
+        if (existingResult.isFailure) {
+            return Result.failure(
+                IOException("Recovery journal is unreadable and was preserved untouched.", existingResult.exceptionOrNull())
+            )
+        }
+        val updated = existingResult.getOrThrow().filterNot { it.stagedName == entry.stagedName } + entry
+        return runCatching {
+            writeRecoveryJournal(updated)
+            _pendingRecoveryIssues.value = updated
+        }
+    }
+
+    internal fun removeRecoveryJournalEntry(stagedName: String): Result<Unit> {
+        val existingResult = readRecoveryJournalResult()
+        if (existingResult.isFailure) {
+            return Result.failure(
+                IOException("Recovery journal is unreadable and was preserved untouched.", existingResult.exceptionOrNull())
+            )
+        }
+        val existing = existingResult.getOrThrow()
+        val updated = existing.filterNot { it.stagedName == stagedName }
+        if (updated.size == existing.size) {
+            return Result.success(Unit)
+        }
+        return runCatching {
+            writeRecoveryJournal(updated)
+            _pendingRecoveryIssues.value = updated
+        }
+    }
+
+    /**
+     * Crash-safe journal persistence:
+     * - Writes the full JSON payload to a unique temp file in the same directory.
+     * - Flushes and fsyncs the temp file before replacement.
+     * - Uses strictly atomic replacement ([journalFileMover]); NEVER falls back to overwriting
+     *   the destination file directly.
+     * - Cleans up only the temporary file on error without deleting any previous valid journal.
+     */
+    internal fun writeRecoveryJournal(entries: List<DeletionRecoveryEntry>) {
+        if (!vaultRootDir.exists() && !vaultRootDir.mkdirs()) {
+            throw IOException("Could not create vault directory for recovery journal.")
+        }
+        val journalFile = File(vaultRootDir, DELETION_RECOVERY_JOURNAL_NAME)
+        if (entries.isEmpty()) {
+            if (journalFile.exists()) {
+                val deleted = fileDeleter(journalFile)
+                if (!deleted && journalFile.exists()) {
+                    throw IOException("Could not remove empty recovery journal file.")
+                }
             }
-            val arr = org.json.JSONArray()
-            entries.forEach { e ->
-                arr.put(
-                    JSONObject()
-                        .put("kind", e.kind)
-                        .put("profileId", e.profileId)
-                        .put("documentId", e.documentId ?: "")
-                        .put("stagedName", e.stagedName)
-                        .put("expectedOriginalName", e.expectedOriginalName)
-                        .put("status", e.status)
-                        .put("detail", e.detail)
-                        .put("recordedAtMillis", e.recordedAtMillis)
-                )
+            return
+        }
+        val arr = org.json.JSONArray()
+        entries.forEach { e ->
+            arr.put(
+                JSONObject()
+                    .put("kind", e.kind)
+                    .put("profileId", e.profileId)
+                    .put("documentId", e.documentId ?: "")
+                    .put("stagedName", e.stagedName)
+                    .put("expectedOriginalName", e.expectedOriginalName)
+                    .put("status", e.status)
+                    .put("detail", e.detail)
+                    .put("recordedAtMillis", e.recordedAtMillis)
+            )
+        }
+        val payload = arr.toString().toByteArray(StandardCharsets.UTF_8)
+        val tmpFile = File(vaultRootDir, "$DELETION_RECOVERY_JOURNAL_NAME.${UUID.randomUUID()}.write.tmp")
+        var moved = false
+        try {
+            FileOutputStream(tmpFile).use { fos ->
+                fos.write(payload)
+                fos.flush()
+                fos.fd.sync()
             }
-            val tmpFile = File(vaultRootDir, "${DELETION_RECOVERY_JOURNAL_NAME}.write.tmp")
-            tmpFile.writeText(arr.toString(), StandardCharsets.UTF_8)
-            if (!tmpFile.renameTo(journalFile)) {
-                journalFile.writeText(arr.toString(), StandardCharsets.UTF_8)
-                tmpFile.delete()
+            journalFileMover(tmpFile, journalFile)
+            moved = true
+        } finally {
+            if (!moved && tmpFile.exists()) {
+                runCatching { fileDeleter(tmpFile) }
             }
+        }
+    }
+
+    private fun addInMemoryRecoveryWarning(entry: DeletionRecoveryEntry) {
+        _inMemoryRecoveryWarnings.update { list ->
+            list.filterNot { it.stagedName == entry.stagedName && it.kind == entry.kind } + entry
         }
     }
 
@@ -1371,6 +1568,7 @@ class EncryptedDocumentRepository(
         const val STAGED_PROFILE_PREFIX = ".deleting_"
         const val TOMBSTONE_SUFFIX = ".del.tmp"
         const val DELETION_RECOVERY_JOURNAL_NAME = ".deletion_recovery_journal.json"
+        const val RECOVERY_KIND_JOURNAL = "recovery_journal"
         const val RECOVERY_KIND_PROFILE_STAGED = "profile_staged"
         const val RECOVERY_KIND_DOCUMENT_TOMBSTONE = "document_tombstone"
         const val RECOVERY_STATUS_RESTORE_FAILED = "RESTORE_FAILED"
@@ -1383,6 +1581,32 @@ class EncryptedDocumentRepository(
         private val TOMBSTONE_FILE_REGEX = Regex(
             """^\.(.+)\.([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.del\.tmp$"""
         )
+
+        /**
+         * Strictly atomic same-directory replacement for the recovery journal.
+         * Never falls back to directly overwriting the destination file.
+         */
+        internal fun atomicReplaceJournalFile(source: File, target: File) {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                moveJournalAtomicallyApi26Plus(source, target) { src, dst, options ->
+                    Files.move(src, dst, *options)
+                }
+            } else if (!source.renameTo(target)) {
+                throw IOException("Failed to atomically replace recovery journal.")
+            }
+        }
+
+        internal fun moveJournalAtomicallyApi26Plus(
+            source: File,
+            target: File,
+            mover: (source: Path, target: Path, options: Array<out CopyOption>) -> Path
+        ) {
+            mover(
+                source.toPath(),
+                target.toPath(),
+                arrayOf(StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            )
+        }
 
         fun createDefault(
             context: Context,
