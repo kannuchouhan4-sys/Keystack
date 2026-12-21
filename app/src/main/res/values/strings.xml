@@ -1,0 +1,22 @@
+<resources>
+    <string name="app_name">KeyStack</string>
+    <string name="splash_subtitle">Your documents. Your privacy.</string>
+    <string name="welcome_heading">Everything important.\nOne secure place.</string>
+    <string name="welcome_body">Your personal space for documents, important records and sensitive information. Organized, private and always within reach.</string>
+    <string name="action_login">Login</string>
+    <string name="action_register">Create Account</string>
+    <string name="action_back">Back</string>
+    <string name="privacy_statement">Your privacy comes first.</string>
+    <string name="theme_system">System</string>
+    <string name="theme_light">Light</string>
+    <string name="theme_dark">Dark</string>
+    <string name="cd_toggle_theme">Change appearance theme</string>
+    <string name="cd_app_logo">KeyStack logo</string>
+    <string name="cd_vault_illustration">Floating secure digital document vault illustration</string>
+    <string name="cd_clear_email">Clear text</string>
+    <string name="theme_dialog_title">Appearance</string>
+    <string name="theme_dialog_subtitle">Choose how KeyStack looks on your device.</string>
+    <string name="theme_system_desc">Follow your device setting automatically</string>
+    <string name="theme_dark_desc">Midnight Luxe deep navy palette</string>
+    <string name="theme_light_desc">Soft Luxe airy daylight palette</string>
+</resources>

@@ -1,0 +1,331 @@
+package com.example.auth
+
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+
+/**
+ * Low-level HTTP contract for Supabase Auth (GoTrue REST v1).
+ * Separated behind an interface so unit tests can mock all server responses without touching network.
+ */
+interface SupabaseAuthApiClient {
+    suspend fun requestEmailOtp(email: String, createUser: Boolean): AuthResult<Int?>
+    suspend fun verifyEmailOtp(email: String, token: String): AuthResult<AuthSession>
+    suspend fun refreshSession(refreshToken: String): AuthResult<AuthSession>
+    suspend fun fetchUser(accessToken: String): AuthResult<AuthAccountUser>
+    suspend fun signOut(accessToken: String): AuthResult<Unit>
+}
+
+/**
+ * Production OkHttp client speaking directly to Supabase Auth (GoTrue REST v1):
+ * - `POST /auth/v1/otp` with `create_user` (`true` for registration, `false` for login)
+ * - `POST /auth/v1/verify` with `type: "email"`
+ * - `POST /auth/v1/token?grant_type=refresh_token`
+ * - `GET  /auth/v1/user`
+ * - `POST /auth/v1/logout?scope=local`
+ *
+ * SECURITY:
+ * - Zero `HttpLoggingInterceptor` attached.
+ * - Uses only the public project URL and publishable/anon key.
+ * - Never includes OTPs, access tokens, or refresh tokens in exception or error messages.
+ */
+class OkHttpSupabaseAuthApiClient(
+    private val config: SupabaseAuthConfig,
+    private val httpClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
+        .build(),
+    private val nowEpochSeconds: () -> Long = { System.currentTimeMillis() / 1000L }
+) : SupabaseAuthApiClient {
+
+    override suspend fun requestEmailOtp(email: String, createUser: Boolean): AuthResult<Int?> =
+        withContext(Dispatchers.IO) {
+            if (!config.isConfigured) return@withContext notConfiguredFailure()
+            val bodyJson = JSONObject().apply {
+                put("email", email)
+                put("create_user", createUser)
+            }.toString()
+
+            val request = baseRequest("${config.normalizedUrl}/auth/v1/otp")
+                .post(bodyJson.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+
+            executeCall(request) { code, _, retryAfter ->
+                if (code in 200..299) {
+                    AuthResult.Success(retryAfter)
+                } else {
+                    null
+                }
+            }
+        }
+
+    override suspend fun verifyEmailOtp(email: String, token: String): AuthResult<AuthSession> =
+        withContext(Dispatchers.IO) {
+            if (!config.isConfigured) return@withContext notConfiguredFailure()
+            val bodyJson = JSONObject().apply {
+                put("email", email)
+                put("token", token)
+                put("type", "email")
+            }.toString()
+
+            val request = baseRequest("${config.normalizedUrl}/auth/v1/verify")
+                .post(bodyJson.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+
+            executeCall(request) { code, body, _ ->
+                if (code in 200..299) {
+                    parseSession(body)
+                } else {
+                    null
+                }
+            }
+        }
+
+    override suspend fun refreshSession(refreshToken: String): AuthResult<AuthSession> =
+        withContext(Dispatchers.IO) {
+            if (!config.isConfigured) return@withContext notConfiguredFailure()
+            val bodyJson = JSONObject().apply {
+                put("refresh_token", refreshToken)
+            }.toString()
+
+            val request = baseRequest("${config.normalizedUrl}/auth/v1/token?grant_type=refresh_token")
+                .post(bodyJson.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+
+            executeCall(request, isRefreshCall = true) { code, body, _ ->
+                if (code in 200..299) {
+                    parseSession(body)
+                } else {
+                    null
+                }
+            }
+        }
+
+    override suspend fun fetchUser(accessToken: String): AuthResult<AuthAccountUser> =
+        withContext(Dispatchers.IO) {
+            if (!config.isConfigured) return@withContext notConfiguredFailure()
+            val request = baseRequest("${config.normalizedUrl}/auth/v1/user")
+                .header("Authorization", "Bearer $accessToken")
+                .get()
+                .build()
+
+            executeCall(request) { code, body, _ ->
+                if (code in 200..299) {
+                    val userJson = JSONObject(body)
+                    val user = parseUser(userJson)
+                    if (user != null) {
+                        AuthResult.Success(user)
+                    } else {
+                        AuthResult.Failure(
+                            AuthError(AuthErrorKind.SERVICE_UNAVAILABLE, "Received an incomplete account response.")
+                        )
+                    }
+                } else {
+                    null
+                }
+            }
+        }
+
+    override suspend fun signOut(accessToken: String): AuthResult<Unit> =
+        withContext(Dispatchers.IO) {
+            if (!config.isConfigured) return@withContext AuthResult.Success(Unit)
+            val request = baseRequest("${config.normalizedUrl}/auth/v1/logout?scope=local")
+                .header("Authorization", "Bearer $accessToken")
+                .post("".toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+
+            executeCall(request) { code, _, _ ->
+                if (code in 200..299 || code == 401 || code == 403 || code == 404) {
+                    AuthResult.Success(Unit)
+                } else {
+                    null
+                }
+            }
+        }
+
+    private fun baseRequest(url: String): Request.Builder =
+        Request.Builder()
+            .url(url)
+            .header("apikey", config.normalizedAnonKey)
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json")
+
+    private fun <T> executeCall(
+        request: Request,
+        isRefreshCall: Boolean = false,
+        onSuccessCandidate: (code: Int, body: String, retryAfterSeconds: Int?) -> AuthResult<T>?
+    ): AuthResult<T> {
+        return try {
+            httpClient.newCall(request).execute().use { response ->
+                val code = response.code
+                val body = response.body?.string().orEmpty()
+                val retryAfter = response.header("Retry-After")?.trim()?.toIntOrNull()
+                onSuccessCandidate(code, body, retryAfter)?.let { return it }
+                AuthResult.Failure(mapHttpError(code, body, retryAfter, isRefreshCall))
+            }
+        } catch (_: IOException) {
+            AuthResult.Failure(
+                AuthError(
+                    kind = AuthErrorKind.NETWORK_UNAVAILABLE,
+                    message = "Unable to reach the authentication service. Check your connection and try again."
+                )
+            )
+        } catch (_: Exception) {
+            AuthResult.Failure(
+                AuthError(
+                    kind = AuthErrorKind.UNKNOWN,
+                    message = "Authentication request failed. Please try again."
+                )
+            )
+        }
+    }
+
+    private fun parseSession(rawJson: String): AuthResult<AuthSession> {
+        return try {
+            val json = JSONObject(rawJson)
+            val accessToken = json.optString("access_token", "")
+            val refreshToken = json.optString("refresh_token", "")
+            val expiresAt = when {
+                json.has("expires_at") && !json.isNull("expires_at") -> json.optLong("expires_at", 0L)
+                json.has("expires_in") -> nowEpochSeconds() + json.optLong("expires_in", 3600L)
+                else -> nowEpochSeconds() + 3600L
+            }
+            val userObj = json.optJSONObject("user")
+            val user = userObj?.let(::parseUser)
+            if (accessToken.isBlank() || refreshToken.isBlank() || user == null) {
+                AuthResult.Failure(
+                    AuthError(
+                        kind = AuthErrorKind.SERVICE_UNAVAILABLE,
+                        message = "Authentication server did not return a valid session."
+                    )
+                )
+            } else {
+                AuthResult.Success(
+                    AuthSession(
+                        accessToken = accessToken,
+                        refreshToken = refreshToken,
+                        expiresAtEpochSeconds = expiresAt,
+                        user = user
+                    )
+                )
+            }
+        } catch (_: Exception) {
+            AuthResult.Failure(
+                AuthError(
+                    kind = AuthErrorKind.SERVICE_UNAVAILABLE,
+                    message = "Could not process the authentication response."
+                )
+            )
+        }
+    }
+
+    private fun parseUser(userObj: JSONObject): AuthAccountUser? {
+        val id = userObj.optString("id", "")
+        val email = userObj.optString("email", "")
+        if (id.isBlank() || email.isBlank()) return null
+        val confirmedAt = userObj.optString("email_confirmed_at", "")
+            .ifBlank { userObj.optString("confirmed_at", "") }
+            .ifBlank { null }
+        return AuthAccountUser(
+            userId = id,
+            email = email,
+            emailVerified = confirmedAt != null,
+            emailConfirmedAt = confirmedAt
+        )
+    }
+
+    private fun mapHttpError(
+        statusCode: Int,
+        rawBody: String,
+        retryAfterHeader: Int?,
+        isRefreshCall: Boolean
+    ): AuthError {
+        val parsed = runCatching { JSONObject(rawBody) }.getOrNull()
+        val errorCode = parsed?.optString("error_code", "").orEmpty()
+            .ifBlank { parsed?.optString("code", "").orEmpty() }
+            .lowercase()
+        val rawMsg = parsed?.optString("msg", "").orEmpty()
+            .ifBlank { parsed?.optString("message", "").orEmpty() }
+            .ifBlank { parsed?.optString("error_description", "").orEmpty() }
+            .lowercase()
+
+        if (isRefreshCall && statusCode in listOf(400, 401, 403)) {
+            return AuthError(
+                kind = AuthErrorKind.REFRESH_FAILED,
+                message = "Your session has expired. Please sign in again."
+            )
+        }
+
+        return when {
+            statusCode == 429 || errorCode.contains("rate_limit") || rawMsg.contains("rate limit") ||
+                rawMsg.contains("security purposes") || rawMsg.contains("after ") -> {
+                val seconds = retryAfterHeader ?: extractSecondsHint(rawMsg) ?: config.defaultResendCooldownSeconds
+                AuthError(
+                    kind = AuthErrorKind.RATE_LIMITED,
+                    message = "Too many attempts. Please wait ${seconds}s before requesting another code.",
+                    retryAfterSeconds = seconds
+                )
+            }
+            errorCode == "otp_expired" || rawMsg.contains("expired") -> {
+                AuthError(
+                    kind = AuthErrorKind.EXPIRED_OTP,
+                    message = "This verification code has expired. Request a new code and try again."
+                )
+            }
+            errorCode == "otp_disabled" || errorCode == "signup_disabled" ||
+                rawMsg.contains("signups not allowed") || rawMsg.contains("user not found") -> {
+                // Privacy-conscious generic wording avoids confirming whether an email exists.
+                AuthError(
+                    kind = AuthErrorKind.ACCOUNT_NOT_AVAILABLE,
+                    message = "Unable to send a sign-in code for this email. If you are new to Vault, create an account first."
+                )
+            }
+            statusCode in listOf(400, 401, 403) &&
+                (rawMsg.contains("token") || rawMsg.contains("otp") || rawMsg.contains("invalid")) -> {
+                AuthError(
+                    kind = AuthErrorKind.INVALID_OTP,
+                    message = "Invalid verification code. Double-check the 6 digits and try again."
+                )
+            }
+            statusCode == 401 || statusCode == 403 -> {
+                AuthError(
+                    kind = AuthErrorKind.SESSION_EXPIRED,
+                    message = "Your session is no longer valid. Please sign in again."
+                )
+            }
+            statusCode in 500..599 -> {
+                AuthError(
+                    kind = AuthErrorKind.SERVICE_UNAVAILABLE,
+                    message = "The authentication service is temporarily unavailable. Please try again later."
+                )
+            }
+            else -> {
+                AuthError(
+                    kind = AuthErrorKind.UNKNOWN,
+                    message = "Authentication could not be completed. Please try again."
+                )
+            }
+        }
+    }
+
+    private fun extractSecondsHint(msg: String): Int? =
+        Regex("(\\d+)\\s*second").find(msg)?.groupValues?.getOrNull(1)?.toIntOrNull()
+
+    private fun <T> notConfiguredFailure(): AuthResult<T> = AuthResult.Failure(
+        AuthError(
+            kind = AuthErrorKind.NOT_CONFIGURED,
+            message = "Supabase Auth is not configured yet. Add SUPABASE_URL and SUPABASE_ANON_KEY in AI Studio Secrets (see SUPABASE_SETUP.md)."
+        )
+    )
+
+    companion object {
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+    }
+}

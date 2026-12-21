@@ -1,0 +1,410 @@
+package com.example.backup
+
+import android.content.Context
+import androidx.work.BackoffPolicy
+import androidx.work.Constraints
+import androidx.work.CoroutineWorker
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.ExistingWorkPolicy
+import androidx.work.ListenableWorker
+import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequest
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.PeriodicWorkRequest
+import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.WorkerFactory
+import androidx.work.WorkerParameters
+import androidx.work.workDataOf
+import com.example.security.ProfileKeyManager
+import java.util.concurrent.TimeUnit
+
+/**
+ * Custom [WorkerFactory] reconstructing all dependencies deterministically from
+ * `appContext` via [AppBackupContainer]. Never relies on any foreground ViewModel
+ * or populated UI singleton.
+ */
+class BackupWorkerFactory(
+    private val dependenciesProvider: (Context) -> BackupWorkerDependencies = { ctx ->
+        val container = AppBackupContainer.get(ctx.applicationContext)
+        BackupWorkerDependencies(
+            keyManager = container.keyManager,
+            authProvider = container.driveAuthManager,
+            backupRepository = container.backupRepository,
+            stateRepository = container.stateRepository,
+            networkChecker = container.networkChecker,
+            notifier = container.notifier
+        )
+    }
+) : WorkerFactory() {
+
+    override fun createWorker(
+        appContext: Context,
+        workerClassName: String,
+        workerParameters: WorkerParameters
+    ): ListenableWorker? {
+        return when (workerClassName) {
+            BackupWorker::class.java.name -> {
+                val deps = dependenciesProvider(appContext.applicationContext)
+                BackupWorker(appContext, workerParameters, deps)
+            }
+            else -> null
+        }
+    }
+}
+
+data class BackupWorkerDependencies(
+    val keyManager: ProfileKeyManager,
+    val authProvider: DriveAuthTokenProvider,
+    val backupRepository: EncryptedBackupRepository,
+    val stateRepository: BackupStateRepository,
+    val networkChecker: NetworkConnectivityChecker,
+    val notifier: BackupNotificationSink
+)
+
+/**
+ * Manages unique per-profile periodic WorkManager schedules and one-time pending backup resume
+ * jobs. Work input data contains strictly non-sensitive keys (`profileId`, `trigger`) — NEVER
+ * tokens, keys, emails, or secrets.
+ */
+class BackupScheduler(
+    private val context: Context,
+    private val stateRepository: BackupStateRepository? = null
+) {
+
+    private val workManager: WorkManager by lazy { WorkManager.getInstance(context.applicationContext) }
+
+    fun applyScheduleForProfile(profileId: String, schedule: BackupSchedule) {
+        val uniqueName = periodicWorkName(profileId)
+        val request = buildPeriodicRequest(profileId, schedule)
+        if (request == null) {
+            workManager.cancelUniqueWork(uniqueName)
+        } else {
+            workManager.enqueueUniquePeriodicWork(
+                uniqueName,
+                ExistingPeriodicWorkPolicy.UPDATE,
+                request
+            )
+        }
+    }
+
+    /**
+     * Enqueues a unique one-time backup resume request when a profile has a pending backup
+     * (for example after unlocking a profile that hit `WAITING_FOR_UNLOCK`).
+     */
+    fun enqueuePendingResume(profileId: String) {
+        if (profileId.isBlank()) return
+        val request = buildResumeRequest(profileId)
+        workManager.enqueueUniqueWork(
+            resumeWorkName(profileId),
+            ExistingWorkPolicy.KEEP,
+            request
+        )
+    }
+
+    suspend fun resumePendingBackupIfNeeded(profileId: String) {
+        if (profileId.isBlank()) return
+        val repo = stateRepository ?: return
+        val state = repo.getProfileState(profileId)
+        if (state.requiresUnlock || state.pendingBackupRequested) {
+            if (!state.requiresReauth) {
+                repo.clearPendingAfterUnlockIfNotNeeded(profileId)
+                enqueuePendingResume(profileId)
+            }
+        }
+    }
+
+    fun cancelAllForProfile(profileId: String) {
+        workManager.cancelUniqueWork(periodicWorkName(profileId))
+        workManager.cancelUniqueWork(resumeWorkName(profileId))
+    }
+
+    companion object {
+        const val KEY_PROFILE_ID = "profile_id"
+        const val KEY_TRIGGER = "trigger"
+        const val TRIGGER_PERIODIC = "PERIODIC"
+        const val TRIGGER_PENDING_RESUME = "PENDING_RESUME"
+        const val MAX_RETRY_ATTEMPTS = 3
+        const val INITIAL_BACKOFF_MINUTES = 15L
+
+        private const val PERIODIC_PREFIX = "keystack_backup_periodic_"
+        private const val RESUME_PREFIX = "keystack_backup_resume_"
+
+        fun periodicWorkName(profileId: String): String = "$PERIODIC_PREFIX$profileId"
+        fun resumeWorkName(profileId: String): String = "$RESUME_PREFIX$profileId"
+
+        data class BackupScheduleSpec(
+            val intervalDays: Long,
+            val requiresNetwork: Boolean,
+            val requiresBatteryNotLow: Boolean
+        )
+
+        fun scheduleSpec(schedule: BackupSchedule): BackupScheduleSpec? = when (schedule) {
+            BackupSchedule.MANUAL_ONLY -> null
+            BackupSchedule.DAILY -> BackupScheduleSpec(
+                intervalDays = 1L,
+                requiresNetwork = true,
+                requiresBatteryNotLow = true
+            )
+            BackupSchedule.WEEKLY -> BackupScheduleSpec(
+                intervalDays = 7L,
+                requiresNetwork = true,
+                requiresBatteryNotLow = true
+            )
+        }
+
+        fun buildPeriodicRequest(profileId: String, schedule: BackupSchedule): PeriodicWorkRequest? {
+            val spec = scheduleSpec(schedule) ?: return null
+            val constraints = Constraints.Builder()
+                .setRequiredNetworkType(
+                    if (spec.requiresNetwork) NetworkType.CONNECTED else NetworkType.NOT_REQUIRED
+                )
+                .setRequiresBatteryNotLow(spec.requiresBatteryNotLow)
+                .build()
+            return PeriodicWorkRequestBuilder<BackupWorker>(spec.intervalDays, TimeUnit.DAYS)
+                .setConstraints(constraints)
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, INITIAL_BACKOFF_MINUTES, TimeUnit.MINUTES)
+                .setInputData(
+                    workDataOf(
+                        KEY_PROFILE_ID to profileId,
+                        KEY_TRIGGER to TRIGGER_PERIODIC
+                    )
+                )
+                .addTag(periodicWorkName(profileId))
+                .build()
+        }
+
+        fun buildResumeRequest(profileId: String): OneTimeWorkRequest {
+            val constraints = Constraints.Builder()
+                .setRequiredNetworkType(NetworkType.CONNECTED)
+                .build()
+            return OneTimeWorkRequestBuilder<BackupWorker>()
+                .setConstraints(constraints)
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, INITIAL_BACKOFF_MINUTES, TimeUnit.MINUTES)
+                .setInputData(
+                    workDataOf(
+                        KEY_PROFILE_ID to profileId,
+                        KEY_TRIGGER to TRIGGER_PENDING_RESUME
+                    )
+                )
+                .addTag(resumeWorkName(profileId))
+                .build()
+        }
+    }
+}
+
+/**
+ * Process-death-safe WorkManager worker for scheduled and pending-resume encrypted backups.
+ *
+ * Security & reliability contract:
+ * - Reconstructs every dependency from [applicationContext] via [BackupWorkerFactory] /
+ *   [AppBackupContainer] (zero ViewModel or UI singleton dependencies).
+ * - NEVER unlocks a profile or touches its DEK while locked; records `WAITING_FOR_UNLOCK` and
+ *   exits cleanly without draining battery in a retry loop.
+ * - Checks persisted `driveAuthPreviouslyGranted`, then attempts supported silent authorization
+ *   via Google Identity Services without launching interactive UI from the background.
+ * - Cleans up orphaned incomplete Drive uploads before starting a fresh safe backup.
+ * - Caps retries to prevent infinite loops and distinguishes `lastSuccessfulBackupAtMillis` from
+ *   `lastAttemptedAtMillis`.
+ */
+class BackupWorker(
+    appContext: Context,
+    params: WorkerParameters,
+    private val deps: BackupWorkerDependencies
+) : CoroutineWorker(appContext, params) {
+
+    // Fallback constructor if WorkManager ever instantiates reflectively without custom factory.
+    constructor(appContext: Context, params: WorkerParameters) : this(
+        appContext = appContext,
+        params = params,
+        deps = AppBackupContainer.get(appContext.applicationContext).let { container ->
+            BackupWorkerDependencies(
+                keyManager = container.keyManager,
+                authProvider = container.driveAuthManager,
+                backupRepository = container.backupRepository,
+                stateRepository = container.stateRepository,
+                networkChecker = container.networkChecker,
+                notifier = container.notifier
+            )
+        }
+    )
+
+    override suspend fun doWork(): Result {
+        val profileId = inputData.getString(BackupScheduler.KEY_PROFILE_ID).orEmpty()
+        if (profileId.isBlank()) {
+            return Result.success()
+        }
+
+        val state = deps.stateRepository.getProfileState(profileId)
+        val shouldRun = state.schedule != BackupSchedule.MANUAL_ONLY || state.pendingBackupRequested
+        if (!shouldRun) {
+            return Result.success()
+        }
+
+        // 1. Check network connectivity before touching auth or Drive.
+        if (!deps.networkChecker.isNetworkAvailable()) {
+            deps.stateRepository.markWaitingForNetwork(profileId)
+            deps.notifier.notifyWaitingForNetwork(profileId)
+            return if (runAttemptCount < BackupScheduler.MAX_RETRY_ATTEMPTS) {
+                Result.retry()
+            } else {
+                Result.success()
+            }
+        }
+
+        // 2. Enforce hard local authentication gate: NEVER unlock or touch DEK while locked.
+        if (!deps.keyManager.isProfileUnlocked(profileId)) {
+            deps.stateRepository.markWaitingForUnlock(profileId)
+            deps.notifier.notifyWaitingForUnlock(profileId)
+            return Result.success()
+        }
+
+        // 3. Check whether Drive authorization was previously granted; attempt silent token recovery.
+        if (!state.driveAuthPreviouslyGranted && deps.authProvider.getValidAccessTokenOrNull() == null) {
+            deps.stateRepository.markNeedsReauth(
+                profileId = profileId,
+                category = BackupErrorCategory.AUTH_REQUIRED,
+                message = "Connect Google Drive to enable automatic encrypted backups.",
+                keepAuthGrantedFlag = false
+            )
+            deps.notifier.notifyNeedsReauth(profileId)
+            return Result.success()
+        }
+
+        val authOutcome = deps.authProvider.authorizeSilent()
+        when (authOutcome) {
+            is DriveAuthOutcome.Authorized -> Unit
+            is DriveAuthOutcome.NeedsUserConsent -> {
+                deps.stateRepository.markNeedsReauth(
+                    profileId = profileId,
+                    category = BackupErrorCategory.AUTH_REQUIRED,
+                    message = "Google Drive requires sign-in confirmation before backing up.",
+                    keepAuthGrantedFlag = state.driveAuthPreviouslyGranted
+                )
+                deps.notifier.notifyNeedsReauth(profileId)
+                return Result.success()
+            }
+            is DriveAuthOutcome.Revoked -> {
+                deps.authProvider.clearToken()
+                deps.stateRepository.markNeedsReauth(
+                    profileId = profileId,
+                    category = BackupErrorCategory.AUTH_REVOKED,
+                    message = authOutcome.message,
+                    keepAuthGrantedFlag = false
+                )
+                deps.notifier.notifyNeedsReauth(profileId)
+                return Result.success()
+            }
+            is DriveAuthOutcome.NetworkUnavailable -> {
+                deps.stateRepository.markWaitingForNetwork(profileId, authOutcome.message)
+                deps.notifier.notifyWaitingForNetwork(profileId)
+                return if (runAttemptCount < BackupScheduler.MAX_RETRY_ATTEMPTS) {
+                    Result.retry()
+                } else {
+                    Result.success()
+                }
+            }
+            is DriveAuthOutcome.Failed -> {
+                return handleTransientOrTerminalFailure(
+                    profileId = profileId,
+                    category = BackupErrorCategory.AUTH_EXPIRED,
+                    message = authOutcome.message,
+                    allowRetry = runAttemptCount < BackupScheduler.MAX_RETRY_ATTEMPTS
+                )
+            }
+        }
+
+        // 4. Execute verified encrypted backup (includes cleanup of any prior interrupted uploads).
+        deps.stateRepository.markRunning(profileId)
+        val result = deps.backupRepository.performBackup(profileId)
+
+        return result.fold(
+            onSuccess = { summary ->
+                deps.stateRepository.markSuccess(
+                    profileId = profileId,
+                    backupId = summary.backupId,
+                    completedAtMillis = summary.createdAtMillis
+                )
+                deps.notifier.notifyCompleted(profileId)
+                Result.success()
+            },
+            onFailure = { error ->
+                when (error) {
+                    is DriveUnauthorizedException -> {
+                        deps.authProvider.clearToken()
+                        deps.stateRepository.markNeedsReauth(
+                            profileId = profileId,
+                            category = BackupErrorCategory.AUTH_EXPIRED,
+                            message = error.message ?: "Google Drive authorization expired. Please reconnect.",
+                            keepAuthGrantedFlag = state.driveAuthPreviouslyGranted
+                        )
+                        deps.notifier.notifyNeedsReauth(profileId)
+                        Result.success()
+                    }
+                    is DriveNetworkException -> {
+                        if (runAttemptCount < BackupScheduler.MAX_RETRY_ATTEMPTS) {
+                            deps.stateRepository.markRetryPending(
+                                profileId = profileId,
+                                category = BackupErrorCategory.NETWORK,
+                                message = "Temporary network error. Will retry automatically.",
+                                attemptCount = runAttemptCount + 1
+                            )
+                            Result.retry()
+                        } else {
+                            deps.stateRepository.markWaitingForNetwork(
+                                profileId = profileId,
+                                message = "Backup paused after network failures. It will run when connectivity stabilizes."
+                            )
+                            deps.notifier.notifyWaitingForNetwork(profileId)
+                            Result.success()
+                        }
+                    }
+                    is IllegalStateException -> {
+                        // Another backup/restore is already running; do not overwrite its state or spin.
+                        Result.success()
+                    }
+                    else -> {
+                        handleTransientOrTerminalFailure(
+                            profileId = profileId,
+                            category = if (error.message?.contains("integrity", ignoreCase = true) == true ||
+                                error.message?.contains("mismatch", ignoreCase = true) == true
+                            ) {
+                                BackupErrorCategory.INTEGRITY
+                            } else {
+                                BackupErrorCategory.INTERRUPTED
+                            },
+                            message = error.message ?: "Encrypted backup could not be completed.",
+                            allowRetry = false
+                        )
+                    }
+                }
+            }
+        )
+    }
+
+    private suspend fun handleTransientOrTerminalFailure(
+        profileId: String,
+        category: BackupErrorCategory,
+        message: String,
+        allowRetry: Boolean
+    ): Result {
+        return if (allowRetry) {
+            deps.stateRepository.markRetryPending(
+                profileId = profileId,
+                category = category,
+                message = message,
+                attemptCount = runAttemptCount + 1
+            )
+            Result.retry()
+        } else {
+            deps.stateRepository.markFailed(
+                profileId = profileId,
+                category = category,
+                message = message,
+                keepPending = true
+            )
+            deps.notifier.notifyFailed(profileId)
+            Result.success()
+        }
+    }
+}

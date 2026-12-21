@@ -1,0 +1,438 @@
+package com.example.auth
+
+import android.content.Context
+import com.example.domain.auth.AuthBackendContract
+import com.example.domain.auth.OtpDispatchResult
+import com.example.domain.auth.OtpVerifyResult
+import com.example.domain.validation.FormValidators
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+
+/**
+ * Production implementation of [AuthRepository] and [AuthBackendContract] backed by Supabase Auth.
+ *
+ * SECURITY GUARANTEES:
+ * - Account authentication is strictly separate from local vault encryption (DEKs are NEVER derived
+ *   from email, OTP, or Supabase tokens, and are NEVER uploaded or unlocked here).
+ * - Prevents duplicate concurrent OTP dispatch and verification requests.
+ * - Persists sessions strictly via Keystore-backed [SessionStore].
+ * - Clears in-memory and persisted sessions cleanly on explicit sign-out without deleting local vaults.
+ * - Never logs raw OTP values, access tokens, or refresh tokens.
+ */
+class SupabaseAuthRepository(
+    private val config: SupabaseAuthConfig,
+    private val apiClient: SupabaseAuthApiClient,
+    private val sessionStore: SessionStore,
+    private val nowEpochSeconds: () -> Long = { System.currentTimeMillis() / 1000L },
+    private val logger: AuthSafeLogger = NoOpAuthSafeLogger
+) : AuthRepository, AuthBackendContract {
+
+    private val requestOtpMutex = Mutex()
+    private val verifyOtpMutex = Mutex()
+    private val sessionMutex = Mutex()
+
+    @Volatile
+    private var inMemorySession: AuthSession? = null
+
+    @Volatile
+    private var sessionState: AccountSessionState = AccountSessionState.SignedOut
+
+    @Volatile
+    private var cooldownUntilEpochSeconds: Long = 0L
+
+    override val isConfigured: Boolean
+        get() = config.isConfigured
+
+    override val currentUser: AuthAccountUser?
+        get() = inMemorySession?.user
+
+    override val currentSessionState: AccountSessionState
+        get() = sessionState
+
+    override suspend fun requestOtp(
+        email: String,
+        mode: AuthOtpMode,
+        termsAccepted: Boolean
+    ): AuthResult<OtpRequestOutcome> {
+        val normalizedEmail = email.trim().lowercase()
+        val emailError = FormValidators.validateEmail(normalizedEmail)
+        if (emailError != null) {
+            return AuthResult.Failure(AuthError(AuthErrorKind.INVALID_EMAIL, emailError))
+        }
+        if (mode == AuthOtpMode.REGISTER && !termsAccepted) {
+            return AuthResult.Failure(
+                AuthError(
+                    AuthErrorKind.TERMS_REQUIRED,
+                    "Please accept the Terms of Service and Privacy Policy to continue."
+                )
+            )
+        }
+        if (!config.isConfigured) {
+            return AuthResult.Failure(
+                AuthError(
+                    AuthErrorKind.NOT_CONFIGURED,
+                    "Supabase Auth is not configured yet. Add SUPABASE_URL and SUPABASE_ANON_KEY in AI Studio Secrets (see SUPABASE_SETUP.md)."
+                )
+            )
+        }
+
+        val now = nowEpochSeconds()
+        if (cooldownUntilEpochSeconds > now) {
+            val remaining = (cooldownUntilEpochSeconds - now).toInt().coerceAtLeast(1)
+            return AuthResult.Failure(
+                AuthError(
+                    kind = AuthErrorKind.RATE_LIMITED,
+                    message = "Please wait ${remaining}s before requesting another verification code.",
+                    retryAfterSeconds = remaining
+                )
+            )
+        }
+
+        if (!requestOtpMutex.tryLock()) {
+            return AuthResult.Failure(
+                AuthError(
+                    kind = AuthErrorKind.DUPLICATE_REQUEST,
+                    message = "A verification code request is already in progress."
+                )
+            )
+        }
+
+        return try {
+            logger.logEvent(
+                "otp_request_start",
+                RedactingAuthLogFilter.redact("mode=${mode.name}, email=${SupabaseAuthConfig.maskEmail(normalizedEmail)}")
+            )
+            when (val response = apiClient.requestEmailOtp(normalizedEmail, createUser = mode.shouldCreateUser)) {
+                is AuthResult.Success -> {
+                    val cooldown = (response.value ?: config.defaultResendCooldownSeconds).coerceAtLeast(1)
+                    cooldownUntilEpochSeconds = nowEpochSeconds() + cooldown
+                    logger.logEvent("otp_request_success", "mode=${mode.name}")
+                    AuthResult.Success(
+                        OtpRequestOutcome(
+                            maskedEmail = SupabaseAuthConfig.maskEmail(normalizedEmail),
+                            cooldownSeconds = cooldown,
+                            mode = mode
+                        )
+                    )
+                }
+                is AuthResult.Failure -> {
+                    if (response.error.kind == AuthErrorKind.RATE_LIMITED) {
+                        val wait = (response.error.retryAfterSeconds ?: config.defaultResendCooldownSeconds).coerceAtLeast(1)
+                        cooldownUntilEpochSeconds = nowEpochSeconds() + wait
+                    }
+                    logger.logEvent(
+                        "otp_request_failure",
+                        RedactingAuthLogFilter.redact("mode=${mode.name}, kind=${response.error.kind.name}")
+                    )
+                    response
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } finally {
+            requestOtpMutex.unlock()
+        }
+    }
+
+    override suspend fun verifyOtp(
+        email: String,
+        code: String,
+        mode: AuthOtpMode
+    ): AuthResult<AuthAccountUser> {
+        val normalizedEmail = email.trim().lowercase()
+        val emailError = FormValidators.validateEmail(normalizedEmail)
+        if (emailError != null) {
+            return AuthResult.Failure(AuthError(AuthErrorKind.INVALID_EMAIL, emailError))
+        }
+        val cleanCode = code.trim()
+        val otpError = FormValidators.validateOtp(cleanCode)
+        if (otpError != null) {
+            return AuthResult.Failure(AuthError(AuthErrorKind.INVALID_OTP, otpError))
+        }
+        if (!config.isConfigured) {
+            return AuthResult.Failure(
+                AuthError(
+                    AuthErrorKind.NOT_CONFIGURED,
+                    "Supabase Auth is not configured yet. Add SUPABASE_URL and SUPABASE_ANON_KEY in AI Studio Secrets (see SUPABASE_SETUP.md)."
+                )
+            )
+        }
+        if (!verifyOtpMutex.tryLock()) {
+            return AuthResult.Failure(
+                AuthError(
+                    AuthErrorKind.DUPLICATE_REQUEST,
+                    "Verification is already in progress."
+                )
+            )
+        }
+
+        return try {
+            logger.logEvent("otp_verify_start", "mode=${mode.name}")
+            when (val response = apiClient.verifyEmailOtp(normalizedEmail, cleanCode)) {
+                is AuthResult.Success -> {
+                    val session = response.value
+                    saveSessionLocked(session)
+                    cooldownUntilEpochSeconds = 0L
+                    logger.logEvent(
+                        "otp_verify_success",
+                        RedactingAuthLogFilter.redact(
+                            "mode=${mode.name}, verified=${session.user.emailVerified}",
+                            knownSecrets = listOf(cleanCode, session.accessToken, session.refreshToken)
+                        )
+                    )
+                    AuthResult.Success(session.user)
+                }
+                is AuthResult.Failure -> {
+                    logger.logEvent(
+                        "otp_verify_failure",
+                        RedactingAuthLogFilter.redact(
+                            "mode=${mode.name}, kind=${response.error.kind.name}",
+                            knownSecrets = listOf(cleanCode)
+                        )
+                    )
+                    response
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } finally {
+            verifyOtpMutex.unlock()
+        }
+    }
+
+    override suspend fun restoreSession(): SessionRestoreResult {
+        sessionMutex.lock()
+        return try {
+            val stored = inMemorySession ?: sessionStore.load()
+            if (stored == null) {
+                sessionState = AccountSessionState.SignedOut
+                return SessionRestoreResult.NoSession
+            }
+            inMemorySession = stored
+
+            if (!config.isConfigured) {
+                // Offline / unconfigured local preview: keep cached identity display without crashing
+                sessionState = AccountSessionState.Authenticated(
+                    user = stored.user,
+                    isOffline = true,
+                    statusNotice = "Account service is not configured. Local vault remains usable."
+                )
+                return SessionRestoreResult.UnavailableOffline(
+                    cachedUser = stored.user,
+                    message = "Account service is not configured."
+                )
+            }
+
+            if (stored.isExpired(nowEpochSeconds())) {
+                return when (val refreshed = refreshInternal(stored.refreshToken)) {
+                    is AuthResult.Success -> {
+                        val updated = refreshed.value
+                        SessionRestoreResult.Restored(updated.user)
+                    }
+                    is AuthResult.Failure -> {
+                        if (refreshed.error.kind == AuthErrorKind.NETWORK_UNAVAILABLE ||
+                            refreshed.error.kind == AuthErrorKind.SERVICE_UNAVAILABLE
+                        ) {
+                            sessionState = AccountSessionState.Authenticated(
+                                user = stored.user,
+                                isOffline = true,
+                                statusNotice = "Offline — local vault remains available."
+                            )
+                            SessionRestoreResult.UnavailableOffline(
+                                cachedUser = stored.user,
+                                message = refreshed.error.message
+                            )
+                        } else {
+                            clearSessionInternal()
+                            sessionState = AccountSessionState.SessionExpired(refreshed.error.message)
+                            SessionRestoreResult.Expired(refreshed.error)
+                        }
+                    }
+                }
+            }
+
+            // Confirm access token is still accepted (e.g., not revoked server-side)
+            when (val userResult = apiClient.fetchUser(stored.accessToken)) {
+                is AuthResult.Success -> {
+                    val refreshedSession = stored.copy(user = userResult.value)
+                    inMemorySession = refreshedSession
+                    sessionStore.save(refreshedSession)
+                    sessionState = AccountSessionState.Authenticated(user = refreshedSession.user, isOffline = false)
+                    SessionRestoreResult.Restored(refreshedSession.user)
+                }
+                is AuthResult.Failure -> {
+                    when (userResult.error.kind) {
+                        AuthErrorKind.SESSION_EXPIRED, AuthErrorKind.INVALID_OTP -> {
+                            // Try one refresh in case the access token was rotated or expired early
+                            when (val refreshed = refreshInternal(stored.refreshToken)) {
+                                is AuthResult.Success -> SessionRestoreResult.Restored(refreshed.value.user)
+                                is AuthResult.Failure -> {
+                                    if (refreshed.error.kind == AuthErrorKind.NETWORK_UNAVAILABLE ||
+                                        refreshed.error.kind == AuthErrorKind.SERVICE_UNAVAILABLE
+                                    ) {
+                                        sessionState = AccountSessionState.Authenticated(
+                                            user = stored.user,
+                                            isOffline = true,
+                                            statusNotice = "Offline — local vault remains available."
+                                        )
+                                        SessionRestoreResult.UnavailableOffline(stored.user, refreshed.error.message)
+                                    } else {
+                                        clearSessionInternal()
+                                        sessionState = AccountSessionState.SessionExpired(refreshed.error.message)
+                                        SessionRestoreResult.Expired(refreshed.error)
+                                    }
+                                }
+                            }
+                        }
+                        AuthErrorKind.NETWORK_UNAVAILABLE, AuthErrorKind.SERVICE_UNAVAILABLE -> {
+                            sessionState = AccountSessionState.Authenticated(
+                                user = stored.user,
+                                isOffline = true,
+                                statusNotice = "Offline — local vault remains available."
+                            )
+                            SessionRestoreResult.UnavailableOffline(stored.user, userResult.error.message)
+                        }
+                        else -> {
+                            clearSessionInternal()
+                            sessionState = AccountSessionState.SessionExpired(userResult.error.message)
+                            SessionRestoreResult.Expired(userResult.error)
+                        }
+                    }
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } finally {
+            sessionMutex.unlock()
+        }
+    }
+
+    override suspend fun refreshSession(): AuthResult<AuthAccountUser> {
+        sessionMutex.lock()
+        return try {
+            val current = inMemorySession ?: sessionStore.load()
+                ?: return AuthResult.Failure(
+                    AuthError(AuthErrorKind.SESSION_EXPIRED, "No active session to refresh.")
+                )
+            when (val result = refreshInternal(current.refreshToken)) {
+                is AuthResult.Success -> AuthResult.Success(result.value.user)
+                is AuthResult.Failure -> {
+                    if (result.error.kind != AuthErrorKind.NETWORK_UNAVAILABLE &&
+                        result.error.kind != AuthErrorKind.SERVICE_UNAVAILABLE
+                    ) {
+                        clearSessionInternal()
+                        sessionState = AccountSessionState.SessionExpired(result.error.message)
+                    }
+                    result
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } finally {
+            sessionMutex.unlock()
+        }
+    }
+
+    override suspend fun signOut(): AuthResult<Unit> {
+        sessionMutex.lock()
+        return try {
+            val token = inMemorySession?.accessToken
+            // Always clear local session even if the remote revoke call fails offline.
+            clearSessionInternal()
+            sessionState = AccountSessionState.SignedOut
+            logger.logEvent("sign_out", "local_cleared=true")
+            if (!token.isNullOrBlank() && config.isConfigured) {
+                runCatching { apiClient.signOut(token) }
+            }
+            AuthResult.Success(Unit)
+        } catch (ce: CancellationException) {
+            throw ce
+        } finally {
+            sessionMutex.unlock()
+        }
+    }
+
+    override fun clearTransientErrors() {
+        if (sessionState is AccountSessionState.SessionExpired && inMemorySession == null) {
+            sessionState = AccountSessionState.SignedOut
+        }
+    }
+
+    // ---- AuthBackendContract bridge (replaces UnconfiguredAuthBackend) ----
+
+    override suspend fun requestEmailOtp(email: String): OtpDispatchResult =
+        when (val result = requestOtp(email = email, mode = AuthOtpMode.LOGIN, termsAccepted = true)) {
+            is AuthResult.Success -> OtpDispatchResult.Dispatched
+            is AuthResult.Failure -> when (result.error.kind) {
+                AuthErrorKind.NOT_CONFIGURED -> OtpDispatchResult.NotConfigured(result.error.message)
+                else -> OtpDispatchResult.Failure(result.error.message)
+            }
+        }
+
+    override suspend fun verifyEmailOtp(email: String, code: String): OtpVerifyResult =
+        when (val result = verifyOtp(email = email, code = code, mode = AuthOtpMode.LOGIN)) {
+            is AuthResult.Success -> OtpVerifyResult.Verified
+            is AuthResult.Failure -> when (result.error.kind) {
+                AuthErrorKind.NOT_CONFIGURED -> OtpVerifyResult.NotConfigured(result.error.message)
+                else -> OtpVerifyResult.InvalidCode(result.error.message)
+            }
+        }
+
+    private suspend fun refreshInternal(refreshToken: String): AuthResult<AuthSession> {
+        return when (val result = apiClient.refreshSession(refreshToken)) {
+            is AuthResult.Success -> {
+                inMemorySession = result.value
+                sessionStore.save(result.value)
+                sessionState = AccountSessionState.Authenticated(user = result.value.user, isOffline = false)
+                logger.logEvent("session_refresh_success", "verified=${result.value.user.emailVerified}")
+                result
+            }
+            is AuthResult.Failure -> {
+                logger.logEvent("session_refresh_failure", "kind=${result.error.kind.name}")
+                result
+            }
+        }
+    }
+
+    private suspend fun saveSessionLocked(session: AuthSession) {
+        sessionMutex.lock()
+        try {
+            inMemorySession = session
+            sessionStore.save(session)
+            sessionState = AccountSessionState.Authenticated(user = session.user, isOffline = false)
+        } finally {
+            sessionMutex.unlock()
+        }
+    }
+
+    private fun clearSessionInternal() {
+        inMemorySession = null
+        cooldownUntilEpochSeconds = 0L
+        sessionStore.clear()
+    }
+}
+
+/**
+ * Application-scoped container for Supabase Auth dependencies so UI/ViewModels share a single
+ * encrypted session store and repository instance without leaking Activity references.
+ */
+class AppAuthContainer private constructor(appContext: Context) {
+    val config: SupabaseAuthConfig = SupabaseAuthConfig.fromBuildConfig()
+    val sessionStore: SessionStore = KeystoreEncryptedSessionStore(appContext)
+    val apiClient: SupabaseAuthApiClient = OkHttpSupabaseAuthApiClient(config)
+    val authRepository: SupabaseAuthRepository = SupabaseAuthRepository(
+        config = config,
+        apiClient = apiClient,
+        sessionStore = sessionStore
+    )
+
+    companion object {
+        @Volatile
+        private var instance: AppAuthContainer? = null
+
+        fun get(context: Context): AppAuthContainer =
+            instance ?: synchronized(this) {
+                instance ?: AppAuthContainer(context.applicationContext).also { instance = it }
+            }
+    }
+}

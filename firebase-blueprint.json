@@ -1,0 +1,202 @@
+{
+  "entities": {
+    "AccountRecord": {
+      "title": "AccountRecord",
+      "description": "Minimal non-sensitive account metadata stored per authenticated Google user.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated Firebase UID owning this account record."
+        },
+        "accountLabel": {
+          "type": "string",
+          "description": "Optional non-sensitive label for the vault account."
+        },
+        "autoLockSeconds": {
+          "type": "integer",
+          "description": "Automatic vault lock timeout in seconds."
+        },
+        "biometricEnabled": {
+          "type": "boolean",
+          "description": "Whether device biometric unlock preference is enabled."
+        },
+        "themeMode": {
+          "type": "string",
+          "enum": ["system", "light", "dark"],
+          "description": "Preferred UI theme mode."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of account record creation (FieldValue.serverTimestamp())."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last account metadata update (FieldValue.serverTimestamp())."
+        }
+      },
+      "required": ["userId", "autoLockSeconds", "biometricEnabled", "themeMode", "createdAt", "updatedAt"]
+    },
+    "CloudProfileManifest": {
+      "title": "CloudProfileManifest",
+      "description": "Zero-knowledge encrypted metadata pointer for an isolated vault profile. Never contains plaintext PII, PINs, passwords, recovery keys, or encryption keys.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated Firebase UID owning this profile manifest."
+        },
+        "profileRefId": {
+          "type": "string",
+          "description": "Random opaque identifier for the isolated profile."
+        },
+        "encryptedMetadataBlob": {
+          "type": "string",
+          "description": "Client-side AES-256-GCM encrypted metadata payload encoded in Base64."
+        },
+        "kdfAlgorithm": {
+          "type": "string",
+          "enum": ["PBKDF2-HMAC-SHA256"],
+          "description": "Key derivation algorithm used locally on the device."
+        },
+        "kdfIterations": {
+          "type": "integer",
+          "description": "Iteration count for the local password KDF."
+        },
+        "kdfSaltB64": {
+          "type": "string",
+          "description": "Public random salt (Base64) used for local KDF derivation."
+        },
+        "documentCount": {
+          "type": "integer",
+          "description": "Count of encrypted documents in this profile."
+        },
+        "credentialCount": {
+          "type": "integer",
+          "description": "Count of encrypted credentials in this profile."
+        },
+        "storageBytes": {
+          "type": "integer",
+          "description": "Total encrypted local storage bytes for this profile."
+        },
+        "driveBackupConnected": {
+          "type": "boolean",
+          "description": "Whether Google Drive appDataFolder backup is linked."
+        },
+        "schemaVersion": {
+          "type": "integer",
+          "description": "Encrypted vault manifest schema version."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of profile manifest creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last manifest update."
+        }
+      },
+      "required": [
+        "userId",
+        "profileRefId",
+        "encryptedMetadataBlob",
+        "kdfAlgorithm",
+        "kdfIterations",
+        "kdfSaltB64",
+        "documentCount",
+        "credentialCount",
+        "storageBytes",
+        "driveBackupConnected",
+        "schemaVersion",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CloudBackupRecord": {
+      "title": "CloudBackupRecord",
+      "description": "Versioned integrity record for an encrypted backup archive. Never stores readable document content or raw keys.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated Firebase UID owning this backup record."
+        },
+        "profileRefId": {
+          "type": "string",
+          "description": "Opaque profile identifier matching the parent profile."
+        },
+        "versionNumber": {
+          "type": "integer",
+          "description": "Monotonic backup archive version number."
+        },
+        "checksumSha256": {
+          "type": "string",
+          "description": "SHA-256 hex digest of the encrypted archive bytes."
+        },
+        "itemCount": {
+          "type": "integer",
+          "description": "Total encrypted records included in the archive."
+        },
+        "totalBytes": {
+          "type": "integer",
+          "description": "Total size of the encrypted archive in bytes."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["VERIFIED", "FAILED", "EXPORTED"],
+          "description": "Verification status of the backup archive."
+        },
+        "encryptedManifestBlob": {
+          "type": "string",
+          "description": "AES-256-GCM encrypted backup manifest details."
+        },
+        "destination": {
+          "type": "string",
+          "enum": ["LOCAL_EXPORT", "GOOGLE_DRIVE_APPDATA"],
+          "description": "Where the encrypted archive was written."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of backup record creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": [
+        "userId",
+        "profileRefId",
+        "versionNumber",
+        "checksumSha256",
+        "itemCount",
+        "totalBytes",
+        "status",
+        "encryptedManifestBlob",
+        "destination",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/AccountRecord" },
+      "description": "Per-user minimal non-sensitive account settings document."
+    },
+    "/users/{userId}/profiles/{profileId}": {
+      "schema": { "$ref": "#/entities/CloudProfileManifest" },
+      "description": "Zero-knowledge encrypted profile metadata pointers scoped to the authenticated owner."
+    },
+    "/users/{userId}/profiles/{profileId}/backups/{backupId}": {
+      "schema": { "$ref": "#/entities/CloudBackupRecord" },
+      "description": "Versioned backup integrity history records scoped strictly to the owning user and profile."
+    }
+  }
+}

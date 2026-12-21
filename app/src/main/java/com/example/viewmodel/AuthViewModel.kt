@@ -1,0 +1,489 @@
+package com.example.viewmodel
+
+import android.content.Context
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.example.auth.AccountSessionState
+import com.example.auth.AppAuthContainer
+import com.example.auth.AuthAccountUser
+import com.example.auth.AuthErrorKind
+import com.example.auth.AuthOtpMode
+import com.example.auth.AuthRepository
+import com.example.auth.AuthResult
+import com.example.auth.SessionRestoreResult
+import com.example.auth.SupabaseAuthConfig
+import com.example.domain.validation.FormValidators
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+data class AuthUiState(
+    val isConfigured: Boolean = false,
+    val sessionState: AccountSessionState = AccountSessionState.SignedOut,
+    val activeMode: AuthOtpMode = AuthOtpMode.LOGIN,
+
+    val email: String = "",
+    val maskedEmail: String = "",
+    val termsAccepted: Boolean = false,
+    val emailError: String? = null,
+    val termsError: String? = null,
+    val emailLoading: Boolean = false,
+    val emailBanner: IntegrationBanner? = null,
+
+    val otpCode: String = "",
+    val otpError: String? = null,
+    val otpLoading: Boolean = false,
+    val otpBanner: IntegrationBanner? = null,
+    val resendSecondsRemaining: Int = 0,
+    val otpExpiryMinutesHint: Int = 10,
+
+    val signOutLoading: Boolean = false,
+    val networkNotice: String? = null
+) {
+    val authenticatedUser: AuthAccountUser?
+        get() = (sessionState as? AccountSessionState.Authenticated)?.user
+
+    val isAuthenticated: Boolean
+        get() = sessionState is AccountSessionState.Authenticated
+
+    val isSessionOffline: Boolean
+        get() = (sessionState as? AccountSessionState.Authenticated)?.isOffline == true
+}
+
+/**
+ * Lifecycle-safe ViewModel managing Supabase Email OTP registration, login, verification,
+ * resend cooldowns, session restoration, refresh recovery, and explicit sign-out.
+ *
+ * CRITICAL: Never unlocks local encrypted vaults and never derives or touches DEKs.
+ */
+class AuthViewModel(
+    private val authRepository: AuthRepository,
+    private val otpExpiryMinutesHint: Int = 10
+) : ViewModel() {
+
+    private val _uiState = MutableStateFlow(
+        AuthUiState(
+            isConfigured = authRepository.isConfigured,
+            sessionState = authRepository.currentSessionState,
+            otpExpiryMinutesHint = otpExpiryMinutesHint
+        )
+    )
+    val uiState: StateFlow<AuthUiState> = _uiState.asStateFlow()
+
+    private var countdownJob: Job? = null
+    private var otpRequestJob: Job? = null
+    private var otpVerifyJob: Job? = null
+
+    fun startFlow(mode: AuthOtpMode) {
+        countdownJob?.cancel()
+        _uiState.update {
+            it.copy(
+                activeMode = mode,
+                isConfigured = authRepository.isConfigured,
+                emailError = null,
+                termsError = null,
+                emailBanner = null,
+                otpCode = "",
+                otpError = null,
+                otpBanner = null,
+                otpLoading = false,
+                resendSecondsRemaining = 0,
+                termsAccepted = if (mode == AuthOtpMode.LOGIN) true else it.termsAccepted
+            )
+        }
+    }
+
+    fun onEmailChange(value: String) {
+        _uiState.update {
+            it.copy(
+                email = value,
+                maskedEmail = SupabaseAuthConfig.maskEmail(value),
+                emailError = null,
+                emailBanner = null
+            )
+        }
+    }
+
+    fun onTermsAcceptedChange(accepted: Boolean) {
+        _uiState.update { it.copy(termsAccepted = accepted, termsError = null, emailBanner = null) }
+    }
+
+    fun onOtpChange(raw: String) {
+        val digits = raw.filter { it.isDigit() }.take(6)
+        _uiState.update { it.copy(otpCode = digits, otpError = null, otpBanner = null) }
+    }
+
+    fun requestOtpCode(onDispatched: () -> Unit = {}) {
+        val current = _uiState.value
+        if (current.emailLoading || otpRequestJob?.isActive == true) return
+
+        val trimmedEmail = current.email.trim()
+        val emailErr = FormValidators.validateEmail(trimmedEmail)
+        val termsErr = if (current.activeMode == AuthOtpMode.REGISTER && !current.termsAccepted) {
+            "Accept the Terms of Service and Privacy Policy to continue."
+        } else {
+            null
+        }
+        if (emailErr != null || termsErr != null) {
+            _uiState.update { it.copy(emailError = emailErr, termsError = termsErr, emailBanner = null) }
+            return
+        }
+
+        otpRequestJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    emailLoading = true,
+                    emailError = null,
+                    termsError = null,
+                    emailBanner = null,
+                    maskedEmail = SupabaseAuthConfig.maskEmail(trimmedEmail)
+                )
+            }
+            try {
+                when (
+                    val result = authRepository.requestOtp(
+                        email = trimmedEmail,
+                        mode = current.activeMode,
+                        termsAccepted = current.termsAccepted
+                    )
+                ) {
+                    is AuthResult.Success -> {
+                        _uiState.update {
+                            it.copy(
+                                emailLoading = false,
+                                maskedEmail = result.value.maskedEmail,
+                                emailBanner = IntegrationBanner(
+                                    message = "A 6-digit verification code was sent to ${result.value.maskedEmail}.",
+                                    kind = IntegrationBannerKind.SUCCESS
+                                ),
+                                otpCode = "",
+                                otpError = null,
+                                otpBanner = null,
+                                networkNotice = null
+                            )
+                        }
+                        startResendCountdown(result.value.cooldownSeconds)
+                        onDispatched()
+                    }
+                    is AuthResult.Failure -> {
+                        val kind = if (result.error.kind == AuthErrorKind.NOT_CONFIGURED) {
+                            IntegrationBannerKind.INFO
+                        } else {
+                            IntegrationBannerKind.ERROR
+                        }
+                        result.error.retryAfterSeconds?.let { wait ->
+                            if (wait > 0) startResendCountdown(wait)
+                        }
+                        _uiState.update {
+                            it.copy(
+                                emailLoading = false,
+                                emailBanner = IntegrationBanner(result.error.message, kind),
+                                networkNotice = if (result.error.kind == AuthErrorKind.NETWORK_UNAVAILABLE) {
+                                    result.error.message
+                                } else {
+                                    it.networkNotice
+                                }
+                            )
+                        }
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            }
+        }
+    }
+
+    fun verifyOtpCode(onVerified: (AuthAccountUser, AuthOtpMode) -> Unit) {
+        val current = _uiState.value
+        if (current.otpLoading || otpVerifyJob?.isActive == true) return
+
+        val otpErr = FormValidators.validateOtp(current.otpCode)
+        if (otpErr != null) {
+            _uiState.update { it.copy(otpError = otpErr, otpBanner = null) }
+            return
+        }
+
+        val email = current.email.trim()
+        val code = current.otpCode
+        val mode = current.activeMode
+
+        otpVerifyJob = viewModelScope.launch {
+            _uiState.update { it.copy(otpLoading = true, otpError = null, otpBanner = null) }
+            try {
+                when (val result = authRepository.verifyOtp(email = email, code = code, mode = mode)) {
+                    is AuthResult.Success -> {
+                        countdownJob?.cancel()
+                        // Clear raw OTP from memory immediately after verification completes.
+                        _uiState.update {
+                            it.copy(
+                                otpLoading = false,
+                                otpCode = "",
+                                otpError = null,
+                                resendSecondsRemaining = 0,
+                                otpBanner = IntegrationBanner("Email verified.", IntegrationBannerKind.SUCCESS),
+                                sessionState = AccountSessionState.Authenticated(
+                                    user = result.value,
+                                    isOffline = false
+                                ),
+                                networkNotice = null
+                            )
+                        }
+                        onVerified(result.value, mode)
+                    }
+                    is AuthResult.Failure -> {
+                        val isExpired = result.error.kind == AuthErrorKind.EXPIRED_OTP
+                        _uiState.update {
+                            it.copy(
+                                otpLoading = false,
+                                otpCode = if (isExpired) "" else it.otpCode,
+                                otpError = if (result.error.kind == AuthErrorKind.NOT_CONFIGURED) null else result.error.message,
+                                otpBanner = if (result.error.kind == AuthErrorKind.NOT_CONFIGURED) {
+                                    IntegrationBanner(result.error.message, IntegrationBannerKind.INFO)
+                                } else if (result.error.kind == AuthErrorKind.NETWORK_UNAVAILABLE ||
+                                    result.error.kind == AuthErrorKind.SERVICE_UNAVAILABLE
+                                ) {
+                                    IntegrationBanner(result.error.message, IntegrationBannerKind.ERROR)
+                                } else {
+                                    null
+                                }
+                            )
+                        }
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            }
+        }
+    }
+
+    fun resendOtpCode() {
+        val current = _uiState.value
+        if (current.resendSecondsRemaining > 0 || current.otpLoading || otpRequestJob?.isActive == true) return
+
+        val email = current.email.trim()
+        val mode = current.activeMode
+        otpRequestJob = viewModelScope.launch {
+            _uiState.update { it.copy(otpLoading = true, otpError = null, otpBanner = null) }
+            try {
+                when (
+                    val result = authRepository.requestOtp(
+                        email = email,
+                        mode = mode,
+                        termsAccepted = true
+                    )
+                ) {
+                    is AuthResult.Success -> {
+                        _uiState.update {
+                            it.copy(
+                                otpLoading = false,
+                                otpCode = "",
+                                maskedEmail = result.value.maskedEmail,
+                                otpBanner = IntegrationBanner(
+                                    message = "A new 6-digit code was sent to ${result.value.maskedEmail}.",
+                                    kind = IntegrationBannerKind.SUCCESS
+                                )
+                            )
+                        }
+                        startResendCountdown(result.value.cooldownSeconds)
+                    }
+                    is AuthResult.Failure -> {
+                        result.error.retryAfterSeconds?.let { wait ->
+                            if (wait > 0) startResendCountdown(wait)
+                        }
+                        _uiState.update {
+                            it.copy(
+                                otpLoading = false,
+                                otpBanner = IntegrationBanner(
+                                    message = result.error.message,
+                                    kind = if (result.error.kind == AuthErrorKind.NOT_CONFIGURED) {
+                                        IntegrationBannerKind.INFO
+                                    } else {
+                                        IntegrationBannerKind.ERROR
+                                    }
+                                )
+                            )
+                        }
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            }
+        }
+    }
+
+    fun restoreSession() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(sessionState = AccountSessionState.Restoring) }
+            try {
+                when (val result = authRepository.restoreSession()) {
+                    is SessionRestoreResult.Restored -> {
+                        _uiState.update {
+                            it.copy(
+                                sessionState = AccountSessionState.Authenticated(
+                                    user = result.user,
+                                    isOffline = result.isOfflineFallback
+                                ),
+                                networkNotice = null
+                            )
+                        }
+                    }
+                    is SessionRestoreResult.UnavailableOffline -> {
+                        _uiState.update {
+                            it.copy(
+                                sessionState = AccountSessionState.Authenticated(
+                                    user = result.cachedUser,
+                                    isOffline = true,
+                                    statusNotice = "Offline — local vault remains available."
+                                ),
+                                networkNotice = result.message
+                            )
+                        }
+                    }
+                    is SessionRestoreResult.Expired -> {
+                        _uiState.update {
+                            it.copy(
+                                sessionState = AccountSessionState.SessionExpired(result.error.message),
+                                networkNotice = null
+                            )
+                        }
+                    }
+                    SessionRestoreResult.NoSession -> {
+                        _uiState.update {
+                            it.copy(
+                                sessionState = AccountSessionState.SignedOut,
+                                networkNotice = null
+                            )
+                        }
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            }
+        }
+    }
+
+    fun refreshSessionIfNeeded() {
+        viewModelScope.launch {
+            when (val result = authRepository.refreshSession()) {
+                is AuthResult.Success -> {
+                    _uiState.update {
+                        it.copy(
+                            sessionState = AccountSessionState.Authenticated(
+                                user = result.value,
+                                isOffline = false
+                            ),
+                            networkNotice = null
+                        )
+                    }
+                }
+                is AuthResult.Failure -> {
+                    if (result.error.kind == AuthErrorKind.NETWORK_UNAVAILABLE ||
+                        result.error.kind == AuthErrorKind.SERVICE_UNAVAILABLE
+                    ) {
+                        _uiState.update { it.copy(networkNotice = result.error.message) }
+                    } else {
+                        _uiState.update {
+                            it.copy(
+                                sessionState = AccountSessionState.SessionExpired(result.error.message),
+                                networkNotice = null
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun signOut(onSignedOut: () -> Unit = {}) {
+        if (_uiState.value.signOutLoading) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(signOutLoading = true) }
+            countdownJob?.cancel()
+            otpRequestJob?.cancel()
+            otpVerifyJob?.cancel()
+            try {
+                authRepository.signOut()
+                _uiState.update {
+                    AuthUiState(
+                        isConfigured = authRepository.isConfigured,
+                        sessionState = AccountSessionState.SignedOut,
+                        otpExpiryMinutesHint = otpExpiryMinutesHint
+                    )
+                }
+                onSignedOut()
+            } catch (ce: CancellationException) {
+                throw ce
+            }
+        }
+    }
+
+    fun changeEmail() {
+        countdownJob?.cancel()
+        otpVerifyJob?.cancel()
+        _uiState.update {
+            it.copy(
+                otpCode = "",
+                otpError = null,
+                otpBanner = null,
+                otpLoading = false,
+                resendSecondsRemaining = 0,
+                emailBanner = null
+            )
+        }
+    }
+
+    fun clearOtp() {
+        countdownJob?.cancel()
+        _uiState.update {
+            it.copy(
+                otpCode = "",
+                otpError = null,
+                otpBanner = null,
+                otpLoading = false,
+                resendSecondsRemaining = 0
+            )
+        }
+    }
+
+    fun startResendCountdown(seconds: Int) {
+        countdownJob?.cancel()
+        if (seconds <= 0) {
+            _uiState.update { it.copy(resendSecondsRemaining = 0) }
+            return
+        }
+        countdownJob = viewModelScope.launch {
+            for (remaining in seconds downTo 0) {
+                _uiState.update { it.copy(resendSecondsRemaining = remaining) }
+                if (remaining > 0) delay(1_000L)
+            }
+        }
+    }
+
+    override fun onCleared() {
+        countdownJob?.cancel()
+        otpRequestJob?.cancel()
+        otpVerifyJob?.cancel()
+        _uiState.update { it.copy(otpCode = "") }
+        super.onCleared()
+    }
+
+    companion object {
+        fun factory(appContext: Context): ViewModelProvider.Factory =
+            object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                    val container = AppAuthContainer.get(appContext)
+                    return AuthViewModel(
+                        authRepository = container.authRepository,
+                        otpExpiryMinutesHint = container.config.otpExpiryMinutesHint
+                    ) as T
+                }
+            }
+    }
+}

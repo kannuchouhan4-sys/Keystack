@@ -1,0 +1,1388 @@
+package com.example.backup
+
+import android.util.Base64
+import androidx.room.withTransaction
+import com.example.data.local.BackupStateDao
+import com.example.data.local.CredentialDao
+import com.example.data.local.DocumentDao
+import com.example.data.local.EncryptedCredentialEntity
+import com.example.data.local.EncryptedDocumentEntity
+import com.example.data.local.KeyStackDatabase
+import com.example.data.local.PendingRemoteUploadEntity
+import com.example.data.local.ProfileDao
+import com.example.data.local.ProfileEntity
+import com.example.domain.auth.AutoLockTimeout
+import com.example.domain.auth.ProfileSecurityMethod
+import com.example.security.PinHardwareKeyCipher
+import com.example.security.PinHardwareUnavailableException
+import com.example.security.ProfileKeyEnvelopes
+import com.example.security.ProfileKeyManager
+import com.example.security.VaultCryptoEngine
+import com.example.security.VaultCryptoException
+import java.io.File
+import java.io.IOException
+import java.io.OutputStream
+import java.nio.charset.StandardCharsets
+import java.util.UUID
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * Coordinates zero-plaintext encrypted Google Drive (`appDataFolder`) backup, version history,
+ * retention, and atomic same-device / new-device restore.
+ *
+ * SECURITY GUARANTEES:
+ * - Only encrypted `.enc` blobs, encrypted document metadata, encrypted credential payloads,
+ *   encrypted profile info, non-sensitive metadata, SHA-256 digests, and the portable
+ *   HKDF-SHA256 recovery-key DEK envelope are uploaded.
+ * - Device-specific keys (`pinKeyEnvelopeBase64`, `biometricKeyEnvelopeBase64`,
+ *   `wrappedDekBase64`, Android Keystore keys) and plaintext secrets are NEVER uploaded.
+ * - Restore verifies the user's recovery key FIRST before downloading/staging blobs, validates
+ *   streaming SHA-256 checksums and AES-GCM authentication tags in a staging directory, creates
+ *   a fresh local v2 hardware-bound PIN/password envelope, and swaps Room + files atomically
+ *   with rollback so partial failures never corrupt an existing vault.
+ */
+class EncryptedBackupRepository(
+    private val database: KeyStackDatabase,
+    private val profileDao: ProfileDao,
+    private val documentDao: DocumentDao,
+    private val credentialDao: CredentialDao,
+    private val keyManager: ProfileKeyManager,
+    private val pinHardwareKeyCipher: PinHardwareKeyCipher?,
+    private val vaultRootDir: File,
+    private val restoreStageRootDir: File,
+    private val driveClient: DriveAppDataClient,
+    private val authProvider: DriveAuthTokenProvider,
+    private val preferencesStore: BackupPreferencesStore,
+    private val kdfIterations: Int = ProfileKeyEnvelopes.DEFAULT_PBKDF2_ITERATIONS,
+    private val nowMillis: () -> Long = { System.currentTimeMillis() },
+    private val transactionRunner: suspend (suspend () -> Unit) -> Unit = { block ->
+        database.withTransaction { block() }
+    },
+    private val backupStateDao: BackupStateDao? = null
+) {
+    private val operationMutex = Mutex()
+
+    fun isOperationRunning(): Boolean = operationMutex.isLocked
+
+    suspend fun fetchConnectedAccount(): Result<DriveAccountInfo> = withContext(Dispatchers.IO) {
+        try {
+            val token = requireAccessToken()
+            Result.success(driveClient.fetchAccountInfo(token))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun performBackup(
+        profileId: String,
+        onProgress: (BackupProgressState) -> Unit = {}
+    ): Result<BackupResultSummary> = withContext(Dispatchers.IO) {
+        if (!operationMutex.tryLock()) {
+            return@withContext Result.failure(IllegalStateException("A backup or restore is already in progress."))
+        }
+
+        val uploadedRemoteIds = mutableListOf<String>()
+        var currentBackupId: String? = null
+        var accessToken: String? = null
+        try {
+            onProgress(BackupProgressState(isRunning = true, stage = BackupStage.PREPARING))
+
+            if (!keyManager.isProfileUnlocked(profileId)) {
+                throw VaultCryptoException("Unlock this profile before running a backup.")
+            }
+
+            val token = requireAccessToken()
+            accessToken = token
+
+            // Clean up any orphaned unverified remote uploads left behind by an interrupted process death.
+            cleanupOrphanedRemoteUploads(token, profileId)
+
+            val profile = profileDao.getProfileById(profileId)
+                ?: throw IOException("Active profile not found.")
+            val recoveryEnvelope = profile.recoveryKeyEnvelopeBase64
+            if (recoveryEnvelope.isNullOrBlank()) {
+                throw VaultCryptoException("Recovery key is required before creating an encrypted cloud backup.")
+            }
+
+            val docs = documentDao.getDocumentsForProfile(profileId)
+            val creds = credentialDao.getCredentialsForProfile(profileId)
+            val profileDir = profileStorageDir(profileId)
+
+            data class LocalBlobPlan(
+                val doc: EncryptedDocumentEntity,
+                val file: File,
+                val sizeBytes: Long,
+                val sha256Hex: String,
+                val remoteName: String
+            )
+
+            val backupId = "bkp_${nowMillis()}_${UUID.randomUUID().toString().replace("-", "").take(10)}"
+            currentBackupId = backupId
+            val plans = docs.map { doc ->
+                val encFile = File(profileDir, doc.encryptedFileName)
+                if (!encFile.exists() || !encFile.isFile) {
+                    throw IOException("Encrypted document file is missing on device and cannot be backed up.")
+                }
+                val size = encFile.length()
+                val sha = BackupCrypto.sha256Hex(encFile)
+                LocalBlobPlan(
+                    doc = doc,
+                    file = encFile,
+                    sizeBytes = size,
+                    sha256Hex = sha,
+                    remoteName = "${BLOB_FILE_PREFIX}${profileId}_${backupId}_${doc.documentId}.enc"
+                )
+            }
+
+            val totalBytes = plans.sumOf { it.sizeBytes }
+            var uploadedBytesSoFar = 0L
+            val objectRefs = mutableListOf<BackupObjectRef>()
+
+            onProgress(
+                BackupProgressState(
+                    isRunning = true,
+                    stage = BackupStage.UPLOADING_FILES,
+                    completedObjects = 0,
+                    totalObjects = plans.size,
+                    transferredBytes = 0L,
+                    totalBytes = totalBytes
+                )
+            )
+
+            for ((index, plan) in plans.withIndex()) {
+                val baseBytes = uploadedBytesSoFar
+                val uploaded = driveClient.uploadFile(
+                    accessToken = token,
+                    fileName = plan.remoteName,
+                    mimeType = "application/octet-stream",
+                    appProperties = mapOf(
+                        PROP_TYPE to TYPE_BLOB,
+                        PROP_PROFILE_ID to profileId,
+                        PROP_BACKUP_ID to backupId,
+                        PROP_DOC_ID to plan.doc.documentId,
+                        PROP_SHA256 to plan.sha256Hex
+                    ),
+                    sourceFile = plan.file,
+                    expectedSizeBytes = plan.sizeBytes,
+                    onBytesWritten = { written ->
+                        onProgress(
+                            BackupProgressState(
+                                isRunning = true,
+                                stage = BackupStage.UPLOADING_FILES,
+                                completedObjects = index,
+                                totalObjects = plans.size,
+                                transferredBytes = (baseBytes + written).coerceAtMost(totalBytes),
+                                totalBytes = totalBytes
+                            )
+                        )
+                    }
+                )
+                uploadedRemoteIds += uploaded.id
+                backupStateDao?.recordPendingRemoteUpload(
+                    PendingRemoteUploadEntity(
+                        backupId = backupId,
+                        remoteFileId = uploaded.id,
+                        profileId = profileId,
+                        createdAtMillis = nowMillis()
+                    )
+                )
+                uploadedBytesSoFar += plan.sizeBytes
+                objectRefs += BackupObjectRef(
+                    documentId = plan.doc.documentId,
+                    encryptedFileName = plan.doc.encryptedFileName,
+                    remoteFileId = uploaded.id,
+                    remoteFileName = plan.remoteName,
+                    sizeBytes = plan.sizeBytes,
+                    sha256Hex = plan.sha256Hex
+                )
+            }
+
+            onProgress(
+                BackupProgressState(
+                    isRunning = true,
+                    stage = BackupStage.UPLOADING_MANIFEST,
+                    completedObjects = plans.size,
+                    totalObjects = plans.size,
+                    transferredBytes = totalBytes,
+                    totalBytes = totalBytes
+                )
+            )
+
+            val createdAt = nowMillis()
+            val sensitiveManifest = BackupSensitiveManifest(
+                displayLabel = profile.displayLabel,
+                profileCreatedAtMillis = profile.createdAtMillis,
+                profileLastActiveAtMillis = profile.lastActiveAtMillis,
+                keyVersion = profile.keyVersion,
+                securityMethod = profile.securityMethod,
+                encryptedProfileInfoBase64 = profile.encryptedProfileInfoBase64,
+                autoLockTimeoutSeconds = profile.autoLockTimeoutSeconds,
+                documents = docs.map {
+                    BackupDocumentRecord(
+                        documentId = it.documentId,
+                        encryptedMetadataBase64 = it.encryptedMetadataBase64,
+                        encryptedFileName = it.encryptedFileName,
+                        createdAtMillis = it.createdAtMillis,
+                        updatedAtMillis = it.updatedAtMillis,
+                        encryptionVersion = it.encryptionVersion
+                    )
+                },
+                credentials = creds.map {
+                    BackupCredentialRecord(
+                        credentialId = it.credentialId,
+                        encryptedPayloadBase64 = it.encryptedPayloadBase64,
+                        createdAtMillis = it.createdAtMillis,
+                        updatedAtMillis = it.updatedAtMillis,
+                        encryptionVersion = it.encryptionVersion
+                    )
+                },
+                objects = objectRefs
+            )
+
+            val sensitiveJson = serializeSensitiveManifest(sensitiveManifest)
+            BackupCrypto.assertNoForbiddenFields(sensitiveJson)
+            val sensitiveBytes = sensitiveJson.toByteArray(StandardCharsets.UTF_8)
+            val encryptedManifestB64 = try {
+                keyManager.withProfileKey(profileId) { dek ->
+                    BackupCrypto.encryptManifest(
+                        dekBytes = dek,
+                        profileId = profileId,
+                        backupId = backupId,
+                        plaintextJsonBytes = sensitiveBytes,
+                        formatVersion = BACKUP_FORMAT_VERSION,
+                        schemaVersion = BACKUP_SCHEMA_VERSION
+                    )
+                }
+            } finally {
+                sensitiveBytes.fill(0)
+            }
+
+            val manifestDigest = BackupCrypto.sha256Hex(
+                encryptedManifestB64.toByteArray(StandardCharsets.UTF_8)
+            )
+            val expectedBlobs = objectRefs.map { ref ->
+                ExpectedBlobRef(remoteFileId = ref.remoteFileId, sizeBytes = ref.sizeBytes)
+            }
+
+            // PHASE 1: Always upload the manifest as IN_PROGRESS with NO verification completion markers.
+            // If Android kills the process before verification completes, this backup can never appear VERIFIED.
+            val inProgressHeader = BackupManifestHeader(
+                backupId = backupId,
+                profileId = profileId,
+                formatVersion = BACKUP_FORMAT_VERSION,
+                schemaVersion = BACKUP_SCHEMA_VERSION,
+                status = BackupStatus.IN_PROGRESS,
+                createdAtMillis = createdAt,
+                documentCount = docs.size,
+                credentialCount = creds.size,
+                totalSizeBytes = totalBytes,
+                objectCount = objectRefs.size,
+                recoveryKeyEnvelopeBase64 = recoveryEnvelope,
+                encryptedManifestBase64 = encryptedManifestB64,
+                manifestSha256Hex = manifestDigest,
+                verifiedAtMillis = 0L,
+                verifiedBlobCount = 0,
+                expectedBlobs = expectedBlobs
+            )
+            val inProgressManifestJson = serializeManifestHeader(inProgressHeader)
+            BackupCrypto.assertNoForbiddenFields(inProgressManifestJson)
+
+            val inProgressManifestBytes = inProgressManifestJson.toByteArray(StandardCharsets.UTF_8)
+            val manifestFileName = "${MANIFEST_FILE_PREFIX}${profileId}_${backupId}.json"
+            val remoteManifest = driveClient.uploadBytes(
+                accessToken = token,
+                fileName = manifestFileName,
+                mimeType = "application/json",
+                appProperties = mapOf(
+                    PROP_TYPE to TYPE_MANIFEST,
+                    PROP_PROFILE_ID to profileId,
+                    PROP_BACKUP_ID to backupId,
+                    PROP_STATUS to BackupStatus.IN_PROGRESS.storageKey
+                ),
+                content = inProgressManifestBytes
+            )
+            uploadedRemoteIds += remoteManifest.id
+            backupStateDao?.recordPendingRemoteUpload(
+                PendingRemoteUploadEntity(
+                    backupId = backupId,
+                    remoteFileId = remoteManifest.id,
+                    profileId = profileId,
+                    createdAtMillis = nowMillis()
+                )
+            )
+
+            onProgress(
+                BackupProgressState(
+                    isRunning = true,
+                    stage = BackupStage.VERIFYING,
+                    completedObjects = plans.size,
+                    totalObjects = plans.size,
+                    transferredBytes = totalBytes,
+                    totalBytes = totalBytes
+                )
+            )
+
+            // Verify uploaded IN_PROGRESS manifest exists with expected size before checking blobs.
+            val verifyInProgressMeta = driveClient.getFileMetadata(token, remoteManifest.id)
+            if (verifyInProgressMeta.sizeBytes != inProgressManifestBytes.size.toLong()) {
+                throw IOException("Uploaded backup manifest size mismatch during verification.")
+            }
+            if (verifyInProgressMeta.appProperties[PROP_STATUS] == BackupStatus.VERIFIED.storageKey) {
+                throw IOException("Unexpected premature VERIFIED state on uploaded manifest.")
+            }
+
+            // Verify every referenced encrypted blob exists and matches its exact expected byte size.
+            for (ref in objectRefs) {
+                val remoteMeta = driveClient.getFileMetadata(token, ref.remoteFileId)
+                if (remoteMeta.sizeBytes != ref.sizeBytes) {
+                    throw IOException("Uploaded file size mismatch during verification.")
+                }
+            }
+
+            // PHASE 2: Only after EVERY remote blob and manifest check succeeds, atomically update
+            // the remote manifest content and appProperties to VERIFIED with completion markers.
+            val verifiedAtMillis = nowMillis().coerceAtLeast(createdAt)
+            val verifiedHeader = inProgressHeader.copy(
+                status = BackupStatus.VERIFIED,
+                verifiedAtMillis = verifiedAtMillis,
+                verifiedBlobCount = objectRefs.size
+            )
+            val verifiedManifestJson = serializeManifestHeader(verifiedHeader)
+            BackupCrypto.assertNoForbiddenFields(verifiedManifestJson)
+            val verifiedManifestBytes = verifiedManifestJson.toByteArray(StandardCharsets.UTF_8)
+
+            driveClient.updateFileMetadataAndContent(
+                accessToken = token,
+                fileId = remoteManifest.id,
+                mimeType = "application/json",
+                appProperties = mapOf(
+                    PROP_TYPE to TYPE_MANIFEST,
+                    PROP_PROFILE_ID to profileId,
+                    PROP_BACKUP_ID to backupId,
+                    PROP_STATUS to BackupStatus.VERIFIED.storageKey,
+                    PROP_VERIFIED_AT to verifiedAtMillis.toString(),
+                    PROP_VERIFIED_BLOB_COUNT to objectRefs.size.toString()
+                ),
+                content = verifiedManifestBytes
+            )
+
+            // Confirm the final remote manifest status update actually persisted before marking success locally.
+            val finalMeta = driveClient.getFileMetadata(token, remoteManifest.id)
+            val persistedVerifiedAt = finalMeta.appProperties[PROP_VERIFIED_AT]?.toLongOrNull() ?: 0L
+            val persistedBlobCount = finalMeta.appProperties[PROP_VERIFIED_BLOB_COUNT]?.toIntOrNull() ?: -1
+            if (finalMeta.sizeBytes != verifiedManifestBytes.size.toLong() ||
+                finalMeta.appProperties[PROP_STATUS] != BackupStatus.VERIFIED.storageKey ||
+                persistedVerifiedAt != verifiedAtMillis ||
+                persistedBlobCount != objectRefs.size
+            ) {
+                throw IOException("Final backup manifest VERIFIED status update could not be confirmed.")
+            }
+
+            // Backup is fully verified and confirmed remotely — clear rollback list and pending rows.
+            uploadedRemoteIds.clear()
+            backupStateDao?.clearPendingRemoteUploadsForBackup(backupId)
+
+            preferencesStore.recordCompletedBackup(
+                createdAtMillis = createdAt,
+                totalSizeBytes = totalBytes,
+                documentCount = docs.size,
+                credentialCount = creds.size
+            )
+
+            onProgress(
+                BackupProgressState(
+                    isRunning = true,
+                    stage = BackupStage.CLEANING_UP,
+                    completedObjects = plans.size,
+                    totalObjects = plans.size,
+                    transferredBytes = totalBytes,
+                    totalBytes = totalBytes
+                )
+            )
+            val retentionKeep = preferencesStore.getPreferences().retentionCount.coerceAtLeast(1)
+            val pruned = runCatching {
+                enforceRetentionPolicy(token, profileId, retentionKeep)
+            }.getOrDefault(0)
+
+            onProgress(
+                BackupProgressState(
+                    isRunning = false,
+                    stage = BackupStage.COMPLETED,
+                    completedObjects = plans.size,
+                    totalObjects = plans.size,
+                    transferredBytes = totalBytes,
+                    totalBytes = totalBytes
+                )
+            )
+
+            Result.success(
+                BackupResultSummary(
+                    backupId = backupId,
+                    remoteManifestFileId = remoteManifest.id,
+                    createdAtMillis = createdAt,
+                    documentCount = docs.size,
+                    credentialCount = creds.size,
+                    objectCount = objectRefs.size,
+                    totalSizeBytes = totalBytes,
+                    prunedBackupsCount = pruned
+                )
+            )
+        } catch (e: Exception) {
+            // Best-effort cleanup so interrupted uploads never leave broken backups in Drive.
+            // Any file whose deletion fails stays in pending_remote_uploads for cleanup on the next run.
+            val tokenForCleanup = accessToken
+            if (!tokenForCleanup.isNullOrBlank() && uploadedRemoteIds.isNotEmpty()) {
+                uploadedRemoteIds.forEach { fileId ->
+                    val deleted = runCatching {
+                        driveClient.deleteFile(tokenForCleanup, fileId)
+                    }.isSuccess
+                    if (deleted && currentBackupId != null) {
+                        backupStateDao?.deletePendingRemoteUpload(profileId, fileId)
+                    }
+                }
+            }
+            onProgress(BackupProgressState(isRunning = false, stage = BackupStage.IDLE))
+            Result.failure(e)
+        } finally {
+            operationMutex.unlock()
+        }
+    }
+
+    /**
+     * Cleans up unverified remote uploads for [profileId] from TWO sources:
+     * 1. Locally tracked `pending_remote_uploads` rows in Room.
+     * 2. Remote orphan discovery using KeyStack naming conventions and `appProperties`
+     *    (closes the process-death window between remote upload completion and local Room insert).
+     *
+     * SAFETY:
+     * - Fails closed (deletes nothing) if listing remote manifests fails.
+     * - NEVER deletes any manifest or blob belonging to a backup whose manifest reports VERIFIED.
+     * - NEVER touches files belonging to another profile.
+     */
+    suspend fun cleanupOrphanedRemoteUploads(
+        accessToken: String,
+        profileId: String
+    ): Int {
+        val manifests = try {
+            listManifestFilesForProfile(accessToken, profileId)
+        } catch (e: DriveUnauthorizedException) {
+            throw e
+        } catch (_: Exception) {
+            return 0
+        }
+
+        val remoteBlobs = try {
+            driveClient.listFiles(accessToken, "${BLOB_FILE_PREFIX}${profileId}_")
+        } catch (e: DriveUnauthorizedException) {
+            throw e
+        } catch (_: Exception) {
+            emptyList()
+        }
+
+        val protectedBackupIds = mutableSetOf<String>()
+        val protectedFileIds = mutableSetOf<String>()
+        for (manifest in manifests) {
+            val backupId = extractBackupIdFromManifest(manifest, profileId)
+            val isVerifiedMarker = manifest.appProperties[PROP_STATUS] == BackupStatus.VERIFIED.storageKey
+            if (isVerifiedMarker) {
+                protectedFileIds += manifest.id
+                if (!backupId.isNullOrBlank()) {
+                    protectedBackupIds += backupId
+                }
+            }
+        }
+        for (blob in remoteBlobs) {
+            val backupId = extractBackupIdFromBlob(blob, profileId)
+            if (!backupId.isNullOrBlank() && backupId in protectedBackupIds) {
+                protectedFileIds += blob.id
+            }
+        }
+
+        var cleaned = 0
+        val deletedRemoteIds = mutableSetOf<String>()
+
+        // 1. Clean locally tracked pending uploads (never deleting any protected verified file).
+        val dao = backupStateDao
+        if (dao != null) {
+            val pending = dao.getPendingRemoteUploadsForProfile(profileId)
+            for (entry in pending) {
+                if (entry.remoteFileId in protectedFileIds || entry.backupId in protectedBackupIds) {
+                    dao.deletePendingRemoteUpload(profileId, entry.remoteFileId)
+                    continue
+                }
+                if (deleteRemoteOrIgnoreMissing(accessToken, entry.remoteFileId)) {
+                    dao.deletePendingRemoteUpload(profileId, entry.remoteFileId)
+                    deletedRemoteIds += entry.remoteFileId
+                    cleaned++
+                }
+            }
+        }
+
+        // 2. Discover and clean untracked remote orphans for this profile (never touching verified backups).
+        for (manifest in manifests) {
+            if (manifest.id in protectedFileIds || manifest.id in deletedRemoteIds) continue
+            val ownerProfile = manifest.appProperties[PROP_PROFILE_ID]
+            if (!ownerProfile.isNullOrBlank() && ownerProfile != profileId) continue
+            val backupId = extractBackupIdFromManifest(manifest, profileId)
+            if (backupId.isNullOrBlank() || backupId in protectedBackupIds) continue
+            if (manifest.appProperties[PROP_STATUS] != BackupStatus.VERIFIED.storageKey) {
+                if (deleteRemoteOrIgnoreMissing(accessToken, manifest.id)) {
+                    deletedRemoteIds += manifest.id
+                    cleaned++
+                }
+            }
+        }
+        for (blob in remoteBlobs) {
+            if (blob.id in protectedFileIds || blob.id in deletedRemoteIds) continue
+            val ownerProfile = blob.appProperties[PROP_PROFILE_ID]
+            if (!ownerProfile.isNullOrBlank() && ownerProfile != profileId) continue
+            val backupId = extractBackupIdFromBlob(blob, profileId)
+            if (backupId.isNullOrBlank() || backupId in protectedBackupIds) continue
+            if (deleteRemoteOrIgnoreMissing(accessToken, blob.id)) {
+                deletedRemoteIds += blob.id
+                cleaned++
+            }
+        }
+
+        return cleaned
+    }
+
+    private suspend fun deleteRemoteOrIgnoreMissing(accessToken: String, remoteFileId: String): Boolean {
+        val result = runCatching { driveClient.deleteFile(accessToken, remoteFileId) }
+        return result.isSuccess ||
+            result.exceptionOrNull() is DriveNotFoundException ||
+            result.exceptionOrNull()?.message?.contains("404") == true ||
+            result.exceptionOrNull()?.message?.contains("not found", ignoreCase = true) == true
+    }
+
+    private fun extractBackupIdFromManifest(file: BackupDriveFile, profileId: String): String? {
+        file.appProperties[PROP_BACKUP_ID]?.takeIf { it.isNotBlank() }?.let { return it }
+        val prefix = "${MANIFEST_FILE_PREFIX}${profileId}_"
+        if (!file.name.startsWith(prefix) || !file.name.endsWith(".json")) return null
+        return file.name.removePrefix(prefix).removeSuffix(".json").ifBlank { null }
+    }
+
+    private fun extractBackupIdFromBlob(file: BackupDriveFile, profileId: String): String? {
+        file.appProperties[PROP_BACKUP_ID]?.takeIf { it.isNotBlank() }?.let { return it }
+        val prefix = "${BLOB_FILE_PREFIX}${profileId}_"
+        if (!file.name.startsWith(prefix) || !file.name.endsWith(".enc")) return null
+        val remainder = file.name.removePrefix(prefix).removeSuffix(".enc")
+        // Expected backupId format: bkp_<digits>_<hex>
+        val match = Regex("^(bkp_\\d+_[A-Za-z0-9]+)_").find(remainder)
+        return match?.groupValues?.getOrNull(1) ?: remainder.substringBeforeLast("_", "").ifBlank { null }
+    }
+
+    suspend fun listBackups(
+        profileIdFilter: String? = null
+    ): Result<List<BackupVersionSummary>> = withContext(Dispatchers.IO) {
+        try {
+            val token = requireAccessToken()
+            val prefix = if (!profileIdFilter.isNullOrBlank()) {
+                "${MANIFEST_FILE_PREFIX}${profileIdFilter}_"
+            } else {
+                MANIFEST_FILE_PREFIX
+            }
+            val files = driveClient.listFiles(token, prefix)
+            val summaries = files.mapNotNull { file ->
+                parseSummarySafely(token, file)
+            }.filter { summary ->
+                profileIdFilter.isNullOrBlank() || summary.profileId == profileIdFilter
+            }.sortedByDescending { it.createdAtMillis }
+            Result.success(summaries)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteBackup(
+        summary: BackupVersionSummary,
+        allowDeleteLastVerified: Boolean = false
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        if (!operationMutex.tryLock()) {
+            return@withContext Result.failure(IllegalStateException("A backup or restore is already in progress."))
+        }
+        try {
+            val token = requireAccessToken()
+            if (!allowDeleteLastVerified && summary.status == BackupStatus.VERIFIED) {
+                val allForProfile = listManifestFilesForProfile(token, summary.profileId)
+                    .mapNotNull { parseSummarySafely(token, it) }
+                    .filter { it.status == BackupStatus.VERIFIED }
+                if (allForProfile.size <= 1 && allForProfile.any { it.backupId == summary.backupId }) {
+                    return@withContext Result.failure(
+                        IllegalStateException(
+                            "KeyStack protects your last verified backup. Create a newer backup before deleting this one."
+                        )
+                    )
+                }
+            }
+            deleteBackupByManifestId(token, summary.profileId, summary.backupId, summary.remoteManifestFileId)
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Result.failure(e)
+        } finally {
+            operationMutex.unlock()
+        }
+    }
+
+    /**
+     * Restores a verified encrypted backup on the same device OR a brand-new device.
+     *
+     * 1. Downloads and validates manifest header & forbidden-field exclusion.
+     * 2. Verifies the user's recovery key FIRST (fail-fast before downloading blobs).
+     * 3. Decrypts and authenticates the manifest with AES-256-GCM + exact AAD.
+     * 4. Downloads every `.enc` file into a staging directory, verifying byte size AND SHA-256.
+     * 5. Authenticates every document metadata row, credential payload, and `.enc` chunk stream.
+     * 6. Wraps the recovered DEK in a fresh local v2 hardware-bound PIN/password envelope.
+     * 7. Atomically swaps files + Room rows inside `database.withTransaction` with rollback.
+     */
+    suspend fun restoreBackup(
+        summary: BackupVersionSummary,
+        recoveryKeyInput: String,
+        newMethod: ProfileSecurityMethod,
+        newSecretChars: CharArray,
+        allowOverwriteExisting: Boolean,
+        onProgress: (BackupProgressState) -> Unit = {}
+    ): Result<RestoreResultSummary> = withContext(Dispatchers.IO) {
+        if (!operationMutex.tryLock()) {
+            newSecretChars.fill('\u0000')
+            return@withContext Result.failure(IllegalStateException("A backup or restore is already in progress."))
+        }
+
+        val stageDir = File(restoreStageRootDir, "${summary.backupId}_${System.nanoTime()}")
+        val rollbackDir = File(restoreStageRootDir, "rollback_${summary.backupId}_${System.nanoTime()}")
+        var recoveredDek: ByteArray? = null
+        var targetProfileDir: File? = null
+        var movedOldToRollback = false
+
+        try {
+            if (summary.status != BackupStatus.VERIFIED) {
+                throw VaultCryptoException("Only verified backups can be restored.")
+            }
+            val token = requireAccessToken()
+
+            onProgress(BackupProgressState(isRunning = true, stage = BackupStage.DOWNLOADING_MANIFEST))
+            val manifestBytes = driveClient.downloadBytes(token, summary.remoteManifestFileId)
+            val manifestJson = String(manifestBytes, StandardCharsets.UTF_8)
+            BackupCrypto.assertNoForbiddenFields(manifestJson)
+
+            val header = parseManifestHeader(manifestJson, summary.remoteManifestFileId)
+            if (header.status != BackupStatus.VERIFIED ||
+                header.verifiedAtMillis <= 0L ||
+                header.verifiedBlobCount != header.objectCount
+            ) {
+                throw VaultCryptoException("Selected backup is incomplete or failed verification.")
+            }
+            if (header.formatVersion != BACKUP_FORMAT_VERSION) {
+                throw VaultCryptoException("Unsupported backup format version (${header.formatVersion}).")
+            }
+            if (header.schemaVersion > BACKUP_SCHEMA_VERSION) {
+                throw VaultCryptoException("Backup was created by a newer version of KeyStack.")
+            }
+            val computedManifestDigest = BackupCrypto.sha256Hex(
+                header.encryptedManifestBase64.toByteArray(StandardCharsets.UTF_8)
+            )
+            if (!BackupCrypto.verifySha256Hex(header.manifestSha256Hex, computedManifestDigest)) {
+                throw VaultCryptoException("Backup manifest integrity check failed.")
+            }
+
+            // Fail-fast recovery key verification BEFORE touching local files or downloading blobs!
+            onProgress(BackupProgressState(isRunning = true, stage = BackupStage.VERIFYING_RECOVERY_KEY))
+            val dek = ProfileKeyEnvelopes.unwrapDekWithRecoveryKey(
+                profileId = header.profileId,
+                userRecoveryInput = recoveryKeyInput,
+                envelopeJson = header.recoveryKeyEnvelopeBase64
+            )
+            recoveredDek = dek
+
+            val decryptedManifestBytes = BackupCrypto.decryptManifest(
+                dekBytes = dek,
+                profileId = header.profileId,
+                backupId = header.backupId,
+                encryptedManifestBase64 = header.encryptedManifestBase64,
+                formatVersion = header.formatVersion,
+                schemaVersion = header.schemaVersion
+            )
+            val sensitiveJson = try {
+                String(decryptedManifestBytes, StandardCharsets.UTF_8)
+            } finally {
+                decryptedManifestBytes.fill(0)
+            }
+            BackupCrypto.assertNoForbiddenFields(sensitiveJson)
+            val sensitive = parseSensitiveManifest(sensitiveJson)
+
+            if (sensitive.documents.size != header.documentCount ||
+                sensitive.credentials.size != header.credentialCount ||
+                sensitive.objects.size != header.objectCount
+            ) {
+                throw VaultCryptoException("Backup manifest counts do not match header metadata.")
+            }
+
+            val existingProfile = profileDao.getProfileById(header.profileId)
+            if (existingProfile != null && !allowOverwriteExisting) {
+                throw IllegalStateException(
+                    "This profile already exists on this device. Confirm overwrite before restoring."
+                )
+            }
+
+            if (!stageDir.exists() && !stageDir.mkdirs()) {
+                throw IOException("Unable to create temporary restore staging directory.")
+            }
+
+            val totalBytes = sensitive.objects.sumOf { it.sizeBytes }
+            var downloadedSoFar = 0L
+
+            onProgress(
+                BackupProgressState(
+                    isRunning = true,
+                    stage = BackupStage.DOWNLOADING_FILES,
+                    completedObjects = 0,
+                    totalObjects = sensitive.objects.size,
+                    transferredBytes = 0L,
+                    totalBytes = totalBytes
+                )
+            )
+
+            val stagedFilesByDocId = mutableMapOf<String, Pair<String, File>>()
+            for ((index, ref) in sensitive.objects.withIndex()) {
+                val safeFileName = File(ref.encryptedFileName).name
+                if (safeFileName != ref.encryptedFileName || safeFileName.isBlank()) {
+                    throw VaultCryptoException("Invalid encrypted filename in backup manifest.")
+                }
+                val stagedFile = File(stageDir, safeFileName)
+                val baseBytes = downloadedSoFar
+                val actualSize = driveClient.downloadFile(
+                    accessToken = token,
+                    fileId = ref.remoteFileId,
+                    destinationFile = stagedFile,
+                    onBytesRead = { read ->
+                        onProgress(
+                            BackupProgressState(
+                                isRunning = true,
+                                stage = BackupStage.DOWNLOADING_FILES,
+                                completedObjects = index,
+                                totalObjects = sensitive.objects.size,
+                                transferredBytes = (baseBytes + read).coerceAtMost(totalBytes),
+                                totalBytes = totalBytes
+                            )
+                        )
+                    }
+                )
+                if (actualSize != ref.sizeBytes) {
+                    throw VaultCryptoException("Downloaded file size mismatch. Backup may be incomplete or tampered with.")
+                }
+                val actualSha = BackupCrypto.sha256Hex(stagedFile)
+                if (!BackupCrypto.verifySha256Hex(ref.sha256Hex, actualSha)) {
+                    throw VaultCryptoException("SHA-256 checksum mismatch. Backup file is corrupted or tampered with.")
+                }
+                downloadedSoFar += actualSize
+                stagedFilesByDocId[ref.documentId] = safeFileName to stagedFile
+            }
+
+            // Validate every document metadata row, credential payload, encrypted profile info,
+            // and `.enc` chunk stream against the recovered DEK (zero plaintext written to disk).
+            onProgress(
+                BackupProgressState(
+                    isRunning = true,
+                    stage = BackupStage.VALIDATING_DATA,
+                    completedObjects = sensitive.objects.size,
+                    totalObjects = sensitive.objects.size,
+                    transferredBytes = totalBytes,
+                    totalBytes = totalBytes
+                )
+            )
+            if (!sensitive.encryptedProfileInfoBase64.isNullOrBlank()) {
+                val infoBytes = Base64.decode(sensitive.encryptedProfileInfoBase64, Base64.NO_WRAP)
+                val plain = VaultCryptoEngine.decryptBytes(
+                    keyBytes = dek,
+                    envelope = infoBytes,
+                    associatedData = VaultCryptoEngine.profileInfoAad(header.profileId)
+                )
+                plain.fill(0)
+            }
+            for (doc in sensitive.documents) {
+                val metaBytes = Base64.decode(doc.encryptedMetadataBase64, Base64.NO_WRAP)
+                val plain = VaultCryptoEngine.decryptBytes(
+                    keyBytes = dek,
+                    envelope = metaBytes,
+                    associatedData = VaultCryptoEngine.metadataAad(header.profileId, doc.documentId)
+                )
+                plain.fill(0)
+
+                val stagedPair = stagedFilesByDocId[doc.documentId]
+                    ?: throw VaultCryptoException("Missing encrypted attachment for a backed-up document.")
+                if (stagedPair.first != doc.encryptedFileName) {
+                    throw VaultCryptoException("Backup attachment reference mismatch.")
+                }
+                stagedPair.second.inputStream().use { input ->
+                    VaultCryptoEngine.decryptStream(
+                        keyBytes = dek,
+                        input = input,
+                        output = DiscardingOutputStream,
+                        profileId = header.profileId,
+                        documentId = doc.documentId
+                    )
+                }
+            }
+            for (cred in sensitive.credentials) {
+                val payloadBytes = Base64.decode(cred.encryptedPayloadBase64, Base64.NO_WRAP)
+                val plain = VaultCryptoEngine.decryptBytes(
+                    keyBytes = dek,
+                    envelope = payloadBytes,
+                    associatedData = VaultCryptoEngine.credentialAad(header.profileId, cred.credentialId)
+                )
+                plain.fill(0)
+            }
+
+            // Create a brand-new local v2 hardware-bound PIN/password envelope (never restores old device keys).
+            val freshPinEnvelope = wrapFreshLocalPinEnvelope(
+                profileId = header.profileId,
+                secretChars = newSecretChars.copyOf(),
+                dekBytes = dek
+            )
+            // Verify fresh envelope decrypts back to the exact recovered DEK before touching local DB.
+            val checkDek = ProfileKeyEnvelopes.unwrapDekWithSecret(
+                profileId = header.profileId,
+                secretChars = newSecretChars.copyOf(),
+                envelopeJson = freshPinEnvelope,
+                pinHardwareKeyCipher = pinHardwareKeyCipher
+            )
+            try {
+                if (!checkDek.contentEquals(dek)) {
+                    throw VaultCryptoException("New local unlock envelope verification failed.")
+                }
+            } finally {
+                checkDek.fill(0)
+            }
+
+            onProgress(
+                BackupProgressState(
+                    isRunning = true,
+                    stage = BackupStage.SWAPPING_VAULT,
+                    completedObjects = sensitive.objects.size,
+                    totalObjects = sensitive.objects.size,
+                    transferredBytes = totalBytes,
+                    totalBytes = totalBytes
+                )
+            )
+
+            // Transactional swap: backup existing files to rollbackDir, swap files, run DB transaction.
+            val destProfileDir = profileStorageDir(header.profileId)
+            targetProfileDir = destProfileDir
+            if (destProfileDir.exists()) {
+                rollbackDir.parentFile?.mkdirs()
+                if (!destProfileDir.renameTo(rollbackDir)) {
+                    destProfileDir.copyRecursively(rollbackDir, overwrite = true)
+                    destProfileDir.deleteRecursively()
+                }
+                movedOldToRollback = true
+            }
+
+            if (!destProfileDir.mkdirs()) {
+                throw IOException("Unable to create local vault directory during restore.")
+            }
+            stagedFilesByDocId.values.forEach { (fileName, stagedFile) ->
+                val destFile = File(destProfileDir, fileName)
+                if (!stagedFile.renameTo(destFile)) {
+                    stagedFile.copyTo(destFile, overwrite = true)
+                }
+            }
+
+            val methodStr = when (newMethod) {
+                ProfileSecurityMethod.PIN -> ProfileEntity.SECURITY_METHOD_PIN
+                ProfileSecurityMethod.PASSWORD -> ProfileEntity.SECURITY_METHOD_PASSWORD
+            }
+            val now = nowMillis()
+            val restoredProfile = ProfileEntity(
+                profileId = header.profileId,
+                displayLabel = sensitive.displayLabel.ifBlank { "Vault #REST" },
+                wrappedDekBase64 = "",
+                keyVersion = sensitive.keyVersion,
+                createdAtMillis = sensitive.profileCreatedAtMillis,
+                lastActiveAtMillis = now,
+                encryptedProfileInfoBase64 = sensitive.encryptedProfileInfoBase64,
+                securityMethod = methodStr,
+                pinKeyEnvelopeBase64 = freshPinEnvelope,
+                recoveryKeyEnvelopeBase64 = header.recoveryKeyEnvelopeBase64,
+                biometricKeyEnvelopeBase64 = null, // Device-bound — never restored
+                biometricEnabled = false,
+                recoveryVerified = true,
+                failedAttempts = 0,
+                lockoutUntilMillis = 0L,
+                autoLockTimeoutSeconds = AutoLockTimeout.fromSeconds(sensitive.autoLockTimeoutSeconds).seconds
+            )
+
+            transactionRunner {
+                if (existingProfile != null) {
+                    documentDao.deleteAllDocumentsForProfile(header.profileId)
+                    credentialDao.deleteAllCredentialsForProfile(header.profileId)
+                    profileDao.updateProfile(restoredProfile)
+                } else {
+                    profileDao.upsertProfile(restoredProfile)
+                }
+                sensitive.documents.forEach { doc ->
+                    documentDao.upsertDocument(
+                        EncryptedDocumentEntity(
+                            documentId = doc.documentId,
+                            profileId = header.profileId,
+                            encryptedMetadataBase64 = doc.encryptedMetadataBase64,
+                            encryptedFileName = doc.encryptedFileName,
+                            createdAtMillis = doc.createdAtMillis,
+                            updatedAtMillis = doc.updatedAtMillis,
+                            encryptionVersion = doc.encryptionVersion
+                        )
+                    )
+                }
+                sensitive.credentials.forEach { cred ->
+                    credentialDao.upsertCredential(
+                        EncryptedCredentialEntity(
+                            credentialId = cred.credentialId,
+                            profileId = header.profileId,
+                            encryptedPayloadBase64 = cred.encryptedPayloadBase64,
+                            createdAtMillis = cred.createdAtMillis,
+                            updatedAtMillis = cred.updatedAtMillis,
+                            encryptionVersion = cred.encryptionVersion
+                        )
+                    )
+                }
+            }
+
+            // Transaction committed cleanly — unlock the restored profile in memory.
+            movedOldToRollback = false
+            keyManager.unlockWithDek(header.profileId, dek)
+
+            onProgress(
+                BackupProgressState(
+                    isRunning = false,
+                    stage = BackupStage.RESTORED,
+                    completedObjects = sensitive.objects.size,
+                    totalObjects = sensitive.objects.size,
+                    transferredBytes = totalBytes,
+                    totalBytes = totalBytes
+                )
+            )
+
+            Result.success(
+                RestoreResultSummary(
+                    profileId = header.profileId,
+                    backupId = header.backupId,
+                    documentCount = sensitive.documents.size,
+                    credentialCount = sensitive.credentials.size,
+                    restoredFileCount = sensitive.objects.size,
+                    totalBytes = totalBytes
+                )
+            )
+        } catch (e: Exception) {
+            // Roll back file directory if the DB transaction failed after swapping files.
+            val rollbackTarget = targetProfileDir
+            if (movedOldToRollback && rollbackTarget != null) {
+                runCatching { rollbackTarget.deleteRecursively() }
+                runCatching {
+                    if (rollbackDir.exists() && !rollbackDir.renameTo(rollbackTarget)) {
+                        rollbackDir.copyRecursively(rollbackTarget, overwrite = true)
+                    }
+                }
+            }
+            onProgress(BackupProgressState(isRunning = false, stage = BackupStage.IDLE))
+            Result.failure(e)
+        } finally {
+            recoveredDek?.fill(0)
+            newSecretChars.fill('\u0000')
+            runCatching { stageDir.deleteRecursively() }
+            runCatching { rollbackDir.deleteRecursively() }
+            operationMutex.unlock()
+        }
+    }
+
+    private suspend fun enforceRetentionPolicy(
+        accessToken: String,
+        profileId: String,
+        keepCount: Int
+    ): Int {
+        val safeKeep = keepCount.coerceAtLeast(1)
+        val verified = listManifestFilesForProfile(accessToken, profileId)
+            .mapNotNull { parseSummarySafely(accessToken, it) }
+            .filter { it.status == BackupStatus.VERIFIED }
+            .sortedByDescending { it.createdAtMillis }
+
+        if (verified.size <= safeKeep) return 0
+        val toPrune = verified.drop(safeKeep)
+        var pruned = 0
+        for (oldBackup in toPrune) {
+            runCatching {
+                deleteBackupByManifestId(
+                    accessToken = accessToken,
+                    profileId = profileId,
+                    backupId = oldBackup.backupId,
+                    manifestFileId = oldBackup.remoteManifestFileId
+                )
+                pruned++
+            }
+        }
+        return pruned
+    }
+
+    private suspend fun deleteBackupByManifestId(
+        accessToken: String,
+        profileId: String,
+        backupId: String,
+        manifestFileId: String
+    ) {
+        val blobPrefix = "${BLOB_FILE_PREFIX}${profileId}_${backupId}_"
+        val blobs = runCatching { driveClient.listFiles(accessToken, blobPrefix) }.getOrDefault(emptyList())
+        blobs.forEach { blob ->
+            runCatching { driveClient.deleteFile(accessToken, blob.id) }
+        }
+        driveClient.deleteFile(accessToken, manifestFileId)
+    }
+
+    private suspend fun listManifestFilesForProfile(
+        accessToken: String,
+        profileId: String
+    ): List<BackupDriveFile> =
+        driveClient.listFiles(accessToken, "${MANIFEST_FILE_PREFIX}${profileId}_")
+
+    private suspend fun parseSummarySafely(
+        accessToken: String,
+        file: BackupDriveFile
+    ): BackupVersionSummary? {
+        return try {
+            val bytes = driveClient.downloadBytes(accessToken, file.id)
+            val json = String(bytes, StandardCharsets.UTF_8)
+            BackupCrypto.assertNoForbiddenFields(json)
+            val header = parseManifestHeader(json, file.id)
+            val digestOk = BackupCrypto.verifySha256Hex(
+                header.manifestSha256Hex,
+                BackupCrypto.sha256Hex(header.encryptedManifestBase64.toByteArray(StandardCharsets.UTF_8))
+            )
+            val propStatus = file.appProperties[PROP_STATUS]
+            val propVerifiedAt = file.appProperties[PROP_VERIFIED_AT]?.toLongOrNull() ?: 0L
+            val propVerifiedBlobCount = file.appProperties[PROP_VERIFIED_BLOB_COUNT]?.toIntOrNull()
+            val hasCompletionMarkers = header.status == BackupStatus.VERIFIED &&
+                propStatus == BackupStatus.VERIFIED.storageKey &&
+                header.verifiedAtMillis > 0L &&
+                propVerifiedAt > 0L &&
+                header.verifiedBlobCount == header.objectCount &&
+                propVerifiedBlobCount == header.objectCount
+
+            val (effectiveStatus, statusNote) = when {
+                !digestOk -> BackupStatus.INCOMPLETE to "Manifest checksum verification failed."
+                header.status == BackupStatus.IN_PROGRESS ||
+                    propStatus == BackupStatus.IN_PROGRESS.storageKey ->
+                    BackupStatus.INCOMPLETE to "Backup was interrupted before verification completed."
+                !hasCompletionMarkers ->
+                    BackupStatus.INCOMPLETE to "Backup is missing completion verification markers."
+                else -> verifyRemoteBlobsForListing(accessToken, header)
+            }
+            BackupVersionSummary(
+                backupId = header.backupId,
+                profileId = header.profileId,
+                remoteManifestFileId = file.id,
+                createdAtMillis = header.createdAtMillis,
+                totalSizeBytes = header.totalSizeBytes,
+                documentCount = header.documentCount,
+                credentialCount = header.credentialCount,
+                objectCount = header.objectCount,
+                status = effectiveStatus,
+                formatVersion = header.formatVersion,
+                schemaVersion = header.schemaVersion,
+                statusNote = statusNote
+            )
+        } catch (e: DriveUnauthorizedException) {
+            throw e
+        } catch (_: Exception) {
+            val props = file.appProperties
+            val fallbackProfileId = props[PROP_PROFILE_ID].orEmpty()
+            val fallbackBackupId = props[PROP_BACKUP_ID].orEmpty().ifBlank { file.id }
+            BackupVersionSummary(
+                backupId = fallbackBackupId,
+                profileId = fallbackProfileId,
+                remoteManifestFileId = file.id,
+                createdAtMillis = file.modifiedTimeMillis,
+                totalSizeBytes = file.sizeBytes,
+                documentCount = 0,
+                credentialCount = 0,
+                objectCount = 0,
+                status = BackupStatus.FAILED,
+                formatVersion = BACKUP_FORMAT_VERSION,
+                schemaVersion = BACKUP_SCHEMA_VERSION,
+                statusNote = "Manifest is corrupted or unreadable"
+            )
+        }
+    }
+
+    private suspend fun verifyRemoteBlobsForListing(
+        accessToken: String,
+        header: BackupManifestHeader
+    ): Pair<BackupStatus, String?> {
+        if (header.objectCount == 0 && header.expectedBlobs.isEmpty()) {
+            return BackupStatus.VERIFIED to null
+        }
+        val remoteBlobs = try {
+            driveClient.listFiles(accessToken, "${BLOB_FILE_PREFIX}${header.profileId}_${header.backupId}_")
+        } catch (e: DriveUnauthorizedException) {
+            throw e
+        } catch (_: Exception) {
+            return BackupStatus.INCOMPLETE to "Could not verify remote encrypted backup files."
+        }
+        val byId = remoteBlobs.associateBy { it.id }
+        val allBlobsOk = if (header.expectedBlobs.isNotEmpty()) {
+            header.expectedBlobs.size == header.objectCount &&
+                header.expectedBlobs.all { expected ->
+                    val actual = byId[expected.remoteFileId]
+                    actual != null && actual.sizeBytes == expected.sizeBytes
+                }
+        } else {
+            remoteBlobs.size == header.objectCount &&
+                remoteBlobs.sumOf { it.sizeBytes } == header.totalSizeBytes
+        }
+        return if (allBlobsOk) {
+            BackupStatus.VERIFIED to null
+        } else {
+            BackupStatus.INCOMPLETE to "One or more encrypted backup files are missing or incomplete."
+        }
+    }
+
+    private fun wrapFreshLocalPinEnvelope(
+        profileId: String,
+        secretChars: CharArray,
+        dekBytes: ByteArray
+    ): String {
+        return try {
+            val hw = pinHardwareKeyCipher
+            if (hw != null) {
+                try {
+                    hw.deleteKey(profileId)
+                    return ProfileKeyEnvelopes.wrapDekWithSecretAndHardware(
+                        profileId = profileId,
+                        secretChars = secretChars,
+                        dekBytes = dekBytes,
+                        pinHardwareKeyCipher = hw,
+                        iterations = kdfIterations
+                    )
+                } catch (_: PinHardwareUnavailableException) {
+                    // Honest fallback when device Keystore is unavailable
+                }
+            }
+            ProfileKeyEnvelopes.wrapDekWithSecret(
+                profileId = profileId,
+                secretChars = secretChars,
+                dekBytes = dekBytes,
+                iterations = kdfIterations
+            )
+        } finally {
+            secretChars.fill('\u0000')
+        }
+    }
+
+    private fun requireAccessToken(): String =
+        authProvider.getValidAccessTokenOrNull() ?: throw DriveUnauthorizedException()
+
+    private fun profileStorageDir(profileId: String): File {
+        val safeFolder = profileId.replace(Regex("[^A-Za-z0-9_-]"), "_")
+        return File(vaultRootDir, safeFolder)
+    }
+
+    private fun serializeManifestHeader(header: BackupManifestHeader): String = JSONObject().apply {
+        put("backupId", header.backupId)
+        put("profileId", header.profileId)
+        put("formatVersion", header.formatVersion)
+        put("schemaVersion", header.schemaVersion)
+        put("status", header.status.storageKey)
+        put("createdAtMillis", header.createdAtMillis)
+        put("documentCount", header.documentCount)
+        put("credentialCount", header.credentialCount)
+        put("totalSizeBytes", header.totalSizeBytes)
+        put("objectCount", header.objectCount)
+        put("recoveryKeyEnvelopeBase64", header.recoveryKeyEnvelopeBase64)
+        put("encryptedManifestBase64", header.encryptedManifestBase64)
+        put("manifestSha256Hex", header.manifestSha256Hex)
+        put("verifiedAtMillis", header.verifiedAtMillis)
+        put("verifiedBlobCount", header.verifiedBlobCount)
+        val expectedArr = JSONArray()
+        header.expectedBlobs.forEach { ref ->
+            expectedArr.put(
+                JSONObject().apply {
+                    put("remoteFileId", ref.remoteFileId)
+                    put("sizeBytes", ref.sizeBytes)
+                }
+            )
+        }
+        put("expectedBlobs", expectedArr)
+    }.toString()
+
+    private fun parseManifestHeader(jsonString: String, remoteFileId: String): BackupManifestHeader {
+        val json = JSONObject(jsonString)
+        val expectedArr = json.optJSONArray("expectedBlobs") ?: JSONArray()
+        val expectedBlobs = buildList {
+            for (i in 0 until expectedArr.length()) {
+                val o = expectedArr.getJSONObject(i)
+                add(
+                    ExpectedBlobRef(
+                        remoteFileId = o.getString("remoteFileId"),
+                        sizeBytes = o.getLong("sizeBytes")
+                    )
+                )
+            }
+        }
+        return BackupManifestHeader(
+            backupId = json.getString("backupId"),
+            profileId = json.getString("profileId"),
+            formatVersion = json.getInt("formatVersion"),
+            schemaVersion = json.getInt("schemaVersion"),
+            status = BackupStatus.fromStorageKey(json.optString("status", "")),
+            createdAtMillis = json.getLong("createdAtMillis"),
+            documentCount = json.getInt("documentCount"),
+            credentialCount = json.getInt("credentialCount"),
+            totalSizeBytes = json.getLong("totalSizeBytes"),
+            objectCount = json.getInt("objectCount"),
+            recoveryKeyEnvelopeBase64 = json.getString("recoveryKeyEnvelopeBase64"),
+            encryptedManifestBase64 = json.getString("encryptedManifestBase64"),
+            manifestSha256Hex = json.getString("manifestSha256Hex"),
+            remoteManifestFileId = remoteFileId,
+            verifiedAtMillis = json.optLong("verifiedAtMillis", 0L),
+            verifiedBlobCount = json.optInt("verifiedBlobCount", 0),
+            expectedBlobs = expectedBlobs
+        )
+    }
+
+    private fun serializeSensitiveManifest(manifest: BackupSensitiveManifest): String {
+        val docsArray = JSONArray()
+        manifest.documents.forEach { d ->
+            docsArray.put(
+                JSONObject().apply {
+                    put("documentId", d.documentId)
+                    put("encryptedMetadataBase64", d.encryptedMetadataBase64)
+                    put("encryptedFileName", d.encryptedFileName)
+                    put("createdAtMillis", d.createdAtMillis)
+                    put("updatedAtMillis", d.updatedAtMillis)
+                    put("encryptionVersion", d.encryptionVersion)
+                }
+            )
+        }
+        val credsArray = JSONArray()
+        manifest.credentials.forEach { c ->
+            credsArray.put(
+                JSONObject().apply {
+                    put("credentialId", c.credentialId)
+                    put("encryptedPayloadBase64", c.encryptedPayloadBase64)
+                    put("createdAtMillis", c.createdAtMillis)
+                    put("updatedAtMillis", c.updatedAtMillis)
+                    put("encryptionVersion", c.encryptionVersion)
+                }
+            )
+        }
+        val objsArray = JSONArray()
+        manifest.objects.forEach { o ->
+            objsArray.put(
+                JSONObject().apply {
+                    put("documentId", o.documentId)
+                    put("encryptedFileName", o.encryptedFileName)
+                    put("remoteFileId", o.remoteFileId)
+                    put("remoteFileName", o.remoteFileName)
+                    put("sizeBytes", o.sizeBytes)
+                    put("sha256Hex", o.sha256Hex)
+                }
+            )
+        }
+        return JSONObject().apply {
+            put("displayLabel", manifest.displayLabel)
+            put("profileCreatedAtMillis", manifest.profileCreatedAtMillis)
+            put("profileLastActiveAtMillis", manifest.profileLastActiveAtMillis)
+            put("keyVersion", manifest.keyVersion)
+            put("securityMethod", manifest.securityMethod)
+            if (!manifest.encryptedProfileInfoBase64.isNullOrBlank()) {
+                put("encryptedProfileInfoBase64", manifest.encryptedProfileInfoBase64)
+            }
+            put("autoLockTimeoutSeconds", manifest.autoLockTimeoutSeconds)
+            put("documents", docsArray)
+            put("credentials", credsArray)
+            put("objects", objsArray)
+        }.toString()
+    }
+
+    private fun parseSensitiveManifest(jsonString: String): BackupSensitiveManifest {
+        val json = JSONObject(jsonString)
+        val docsArr = json.optJSONArray("documents") ?: JSONArray()
+        val docs = buildList {
+            for (i in 0 until docsArr.length()) {
+                val o = docsArr.getJSONObject(i)
+                add(
+                    BackupDocumentRecord(
+                        documentId = o.getString("documentId"),
+                        encryptedMetadataBase64 = o.getString("encryptedMetadataBase64"),
+                        encryptedFileName = o.getString("encryptedFileName"),
+                        createdAtMillis = o.getLong("createdAtMillis"),
+                        updatedAtMillis = o.getLong("updatedAtMillis"),
+                        encryptionVersion = o.getInt("encryptionVersion")
+                    )
+                )
+            }
+        }
+        val credsArr = json.optJSONArray("credentials") ?: JSONArray()
+        val creds = buildList {
+            for (i in 0 until credsArr.length()) {
+                val o = credsArr.getJSONObject(i)
+                add(
+                    BackupCredentialRecord(
+                        credentialId = o.getString("credentialId"),
+                        encryptedPayloadBase64 = o.getString("encryptedPayloadBase64"),
+                        createdAtMillis = o.getLong("createdAtMillis"),
+                        updatedAtMillis = o.getLong("updatedAtMillis"),
+                        encryptionVersion = o.getInt("encryptionVersion")
+                    )
+                )
+            }
+        }
+        val objsArr = json.optJSONArray("objects") ?: JSONArray()
+        val objs = buildList {
+            for (i in 0 until objsArr.length()) {
+                val o = objsArr.getJSONObject(i)
+                add(
+                    BackupObjectRef(
+                        documentId = o.getString("documentId"),
+                        encryptedFileName = o.getString("encryptedFileName"),
+                        remoteFileId = o.getString("remoteFileId"),
+                        remoteFileName = o.getString("remoteFileName"),
+                        sizeBytes = o.getLong("sizeBytes"),
+                        sha256Hex = o.getString("sha256Hex")
+                    )
+                )
+            }
+        }
+        return BackupSensitiveManifest(
+            displayLabel = json.optString("displayLabel", "Vault"),
+            profileCreatedAtMillis = json.getLong("profileCreatedAtMillis"),
+            profileLastActiveAtMillis = json.getLong("profileLastActiveAtMillis"),
+            keyVersion = json.getInt("keyVersion"),
+            securityMethod = json.optString("securityMethod", ProfileEntity.SECURITY_METHOD_PIN),
+            encryptedProfileInfoBase64 = json.optString("encryptedProfileInfoBase64", "").ifBlank { null },
+            autoLockTimeoutSeconds = json.optInt("autoLockTimeoutSeconds", AutoLockTimeout.IMMEDIATELY.seconds),
+            documents = docs,
+            credentials = creds,
+            objects = objs
+        )
+    }
+
+    private object DiscardingOutputStream : OutputStream() {
+        override fun write(b: Int) = Unit
+        override fun write(b: ByteArray, off: Int, len: Int) = Unit
+    }
+
+    companion object {
+        const val RESTORE_STAGE_DIR = "backup_restore_stage"
+        const val PROP_TYPE = "keystackType"
+        const val PROP_PROFILE_ID = "profileId"
+        const val PROP_BACKUP_ID = "backupId"
+        const val PROP_DOC_ID = "documentId"
+        const val PROP_SHA256 = "sha256"
+        const val PROP_STATUS = "status"
+        const val PROP_VERIFIED_AT = "verifiedAtMillis"
+        const val PROP_VERIFIED_BLOB_COUNT = "verifiedBlobCount"
+        const val TYPE_MANIFEST = "manifest"
+        const val TYPE_BLOB = "blob"
+    }
+}

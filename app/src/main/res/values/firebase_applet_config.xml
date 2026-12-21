@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<resources xmlns:tools="http://schemas.android.com/tools" tools:ignore="UnusedResources">
+    <string name="firestore_database_id" translatable="false">ai-studio-android-sanctumv-68f18991-223b-459b-a204-66770ec98e6a</string>
+</resources>

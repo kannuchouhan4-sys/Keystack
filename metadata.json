@@ -1,0 +1,6 @@
+{
+  "name": "KeyStack",
+  "description": "Midnight Luxe UI foundation for KeyStack, a private personal digital vault and document organizer.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

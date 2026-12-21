@@ -1,0 +1,203 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Global Helpers ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    // --- Entity Validation Blueprints ---
+    function isValidAccountRecord(data, userId) {
+      return data.userId is string &&
+             data.userId == userId &&
+             (!('accountLabel' in data) || (data.accountLabel is string && data.accountLabel.size() <= 80)) &&
+             data.autoLockSeconds is int &&
+             data.autoLockSeconds >= 0 &&
+             data.autoLockSeconds <= 3600 &&
+             data.biometricEnabled is bool &&
+             data.themeMode is string &&
+             data.themeMode in ['system', 'light', 'dark'] &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidCloudProfileManifest(data, userId, profileId) {
+      return data.userId is string &&
+             data.userId == userId &&
+             data.profileRefId is string &&
+             data.profileRefId == profileId &&
+             isValidId(data.profileRefId) &&
+             data.encryptedMetadataBlob is string &&
+             data.encryptedMetadataBlob.size() >= 1 &&
+             data.encryptedMetadataBlob.size() <= 8192 &&
+             data.kdfAlgorithm is string &&
+             data.kdfAlgorithm in ['PBKDF2-HMAC-SHA256'] &&
+             data.kdfIterations is int &&
+             data.kdfIterations >= 100000 &&
+             data.kdfIterations <= 1000000 &&
+             data.kdfSaltB64 is string &&
+             data.kdfSaltB64.size() >= 16 &&
+             data.kdfSaltB64.size() <= 128 &&
+             data.documentCount is int &&
+             data.documentCount >= 0 &&
+             data.documentCount <= 10000 &&
+             data.credentialCount is int &&
+             data.credentialCount >= 0 &&
+             data.credentialCount <= 10000 &&
+             data.storageBytes is int &&
+             data.storageBytes >= 0 &&
+             data.storageBytes <= 1073741824 &&
+             data.driveBackupConnected is bool &&
+             data.schemaVersion is int &&
+             data.schemaVersion >= 1 &&
+             data.schemaVersion <= 100 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidCloudBackupRecord(data, userId, profileId) {
+      return data.userId is string &&
+             data.userId == userId &&
+             data.profileRefId is string &&
+             data.profileRefId == profileId &&
+             data.versionNumber is int &&
+             data.versionNumber >= 1 &&
+             data.versionNumber <= 100000 &&
+             data.checksumSha256 is string &&
+             data.checksumSha256.size() == 64 &&
+             data.checksumSha256.matches('^[a-fA-F0-9]{64}$') &&
+             data.itemCount is int &&
+             data.itemCount >= 0 &&
+             data.itemCount <= 10000 &&
+             data.totalBytes is int &&
+             data.totalBytes >= 0 &&
+             data.totalBytes <= 1073741824 &&
+             data.status is string &&
+             data.status in ['VERIFIED', 'FAILED', 'EXPORTED'] &&
+             data.encryptedManifestBlob is string &&
+             data.encryptedManifestBlob.size() >= 1 &&
+             data.encryptedManifestBlob.size() <= 8192 &&
+             data.destination is string &&
+             data.destination in ['LOCAL_EXPORT', 'GOOGLE_DRIVE_APPDATA'] &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    // --- Collection Rules ---
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if isOwner(userId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       incoming().keys().hasAll(['userId', 'autoLockSeconds', 'biometricEnabled', 'themeMode', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'accountLabel', 'autoLockSeconds', 'biometricEnabled', 'themeMode', 'createdAt', 'updatedAt']) &&
+                       isValidAccountRecord(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isValidAccountRecord(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['accountLabel', 'autoLockSeconds', 'biometricEnabled', 'themeMode', 'updatedAt']);
+
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      match /profiles/{profileId} {
+        allow get: if isOwner(userId) && isValidId(profileId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(profileId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'profileRefId', 'encryptedMetadataBlob',
+                           'kdfAlgorithm', 'kdfIterations', 'kdfSaltB64',
+                           'documentCount', 'credentialCount', 'storageBytes',
+                           'driveBackupConnected', 'schemaVersion', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'profileRefId', 'encryptedMetadataBlob',
+                           'kdfAlgorithm', 'kdfIterations', 'kdfSaltB64',
+                           'documentCount', 'credentialCount', 'storageBytes',
+                           'driveBackupConnected', 'schemaVersion', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidCloudProfileManifest(incoming(), userId, profileId);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(profileId) &&
+                         isValidCloudProfileManifest(incoming(), userId, profileId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().profileRefId == existing().profileRefId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'encryptedMetadataBlob', 'kdfAlgorithm', 'kdfIterations', 'kdfSaltB64',
+                           'documentCount', 'credentialCount', 'storageBytes',
+                           'driveBackupConnected', 'schemaVersion', 'updatedAt'
+                         ]);
+
+        allow delete: if isOwner(userId) && isValidId(profileId);
+
+        match /backups/{backupId} {
+          allow get: if isOwner(userId) && isValidId(profileId) && isValidId(backupId);
+          allow list: if isOwner(userId);
+
+          allow create: if isOwner(userId) &&
+                           isValidId(profileId) &&
+                           isValidId(backupId) &&
+                           exists(/databases/$(database)/documents/users/$(userId)/profiles/$(profileId)) &&
+                           incoming().keys().hasAll([
+                             'userId', 'profileRefId', 'versionNumber', 'checksumSha256',
+                             'itemCount', 'totalBytes', 'status', 'encryptedManifestBlob',
+                             'destination', 'createdAt', 'updatedAt'
+                           ]) &&
+                           incoming().keys().hasOnly([
+                             'userId', 'profileRefId', 'versionNumber', 'checksumSha256',
+                             'itemCount', 'totalBytes', 'status', 'encryptedManifestBlob',
+                             'destination', 'createdAt', 'updatedAt'
+                           ]) &&
+                           isValidCloudBackupRecord(incoming(), userId, profileId);
+
+          allow update: if isOwner(userId) &&
+                           isValidId(profileId) &&
+                           isValidId(backupId) &&
+                           isValidCloudBackupRecord(incoming(), userId, profileId) &&
+                           incoming().userId == existing().userId &&
+                           incoming().profileRefId == existing().profileRefId &&
+                           incoming().checksumSha256 == existing().checksumSha256 &&
+                           incoming().createdAt == existing().createdAt &&
+                           existing().status != 'VERIFIED' &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+
+          allow delete: if isOwner(userId) && isValidId(profileId) && isValidId(backupId);
+        }
+      }
+    }
+  }
+}
