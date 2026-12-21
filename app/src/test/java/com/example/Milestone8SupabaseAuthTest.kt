@@ -70,7 +70,8 @@ class Milestone8SupabaseAuthTest {
 
     private val validConfig = SupabaseAuthConfig(
         projectUrl = "https://example-project.supabase.co",
-        anonKey = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.publicanonkey",
+        // Base64URL({"alg":"HS256","typ":"JWT"}).Base64URL({"role":"anon","iss":"supabase"}).sig
+        anonKey = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoiYW5vbiIsImlzcyI6InN1cGFiYXNlIn0.publicTestSignature123456",
         defaultResendCooldownSeconds = 60
     )
 

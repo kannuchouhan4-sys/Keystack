@@ -52,6 +52,7 @@ enum class AuthErrorKind {
     SESSION_EXPIRED,
     REFRESH_FAILED,
     DUPLICATE_REQUEST,
+    STORAGE_ERROR,
     UNKNOWN
 }
 

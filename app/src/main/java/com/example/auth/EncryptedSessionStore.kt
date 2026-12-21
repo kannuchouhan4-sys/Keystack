@@ -1,22 +1,36 @@
 package com.example.auth
 
 import android.content.Context
+import android.os.Build
 import android.util.Base64
 import com.example.security.AndroidKeystoreMasterKeyCipher
+import com.example.security.KeyInvalidatedException
 import com.example.security.MasterKeyCipher
 import com.example.security.VaultCryptoEngine
 import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
 import java.nio.charset.StandardCharsets
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 /**
- * Persistence contract for Supabase Auth sessions.
+ * Asynchronous persistence contract for Supabase Auth sessions.
+ * All disk I/O and cryptographic operations execute off the Android main thread.
  * Production builds MUST use [KeystoreEncryptedSessionStore].
  */
 interface SessionStore {
-    fun save(session: AuthSession)
-    fun load(): AuthSession?
-    fun clear()
+    suspend fun save(session: AuthSession)
+    suspend fun load(): AuthSession?
+    suspend fun clear()
 }
 
 /**
@@ -24,14 +38,20 @@ interface SessionStore {
  * - A fresh random 256-bit AES-GCM session DEK encrypts the serialized session JSON.
  * - That 256-bit DEK is wrapped by [MasterKeyCipher] (`AndroidKeystoreMasterKeyCipher` in production,
  *   non-exportable hardware-backed AES-256-GCM key).
- * - Stored under `filesDir/secure_auth/supabase_session.enc`, excluded from Android Auto Backup
- *   and device transfer in `backup_rules.xml` and `data_extraction_rules.xml`.
- * - Zero plaintext tokens in SharedPreferences, DataStore, Room, or WorkManager.
+ * - All reads, writes, encryption, decryption, and deletions run on [ioDispatcher] (`Dispatchers.IO`)
+ *   and are serialized with a [Mutex] to prevent races between save, load, refresh, and sign-out.
+ * - Writes go to a unique temp file in the same directory, flush + `fd.sync()`, and atomically
+ *   replace the destination so a partial write can never corrupt an active session file.
+ * - Never falls back to plaintext storage or an insecure software key.
  */
 class KeystoreEncryptedSessionStore(
     private val storageFile: File,
-    private val masterKeyCipher: MasterKeyCipher
+    private val masterKeyCipher: MasterKeyCipher,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val fileMover: (source: File, target: File) -> Unit = ::atomicReplaceFile
 ) : SessionStore {
+
+    private val mutex = Mutex()
 
     constructor(context: Context) : this(
         storageFile = File(
@@ -41,9 +61,30 @@ class KeystoreEncryptedSessionStore(
         masterKeyCipher = AndroidKeystoreMasterKeyCipher(SESSION_KEYSTORE_ALIAS)
     )
 
-    override fun save(session: AuthSession) {
-        val parent = storageFile.parentFile ?: return
-        if (!parent.exists()) parent.mkdirs()
+    override suspend fun save(session: AuthSession): Unit = withContext(ioDispatcher) {
+        mutex.withLock {
+            saveLocked(session, allowKeyResetOnInvalidation = true)
+        }
+    }
+
+    override suspend fun load(): AuthSession? = withContext(ioDispatcher) {
+        mutex.withLock {
+            loadLocked()
+        }
+    }
+
+    override suspend fun clear(): Unit = withContext(ioDispatcher) {
+        mutex.withLock {
+            clearLocked()
+        }
+    }
+
+    private fun saveLocked(session: AuthSession, allowKeyResetOnInvalidation: Boolean) {
+        val parent = storageFile.parentFile
+            ?: throw IOException("Session storage parent directory is missing.")
+        if (!parent.exists() && !parent.mkdirs()) {
+            throw IOException("Unable to create session storage directory.")
+        }
 
         val json = JSONObject().apply {
             put("accessToken", session.accessToken)
@@ -59,37 +100,59 @@ class KeystoreEncryptedSessionStore(
 
         val plaintextBytes = json.toByteArray(StandardCharsets.UTF_8)
         val sessionDek = VaultCryptoEngine.generateDataKey()
+        var envelopeBytes: ByteArray? = null
+        var tempFile: File? = null
         try {
-            val wrappedDek = masterKeyCipher.wrap(sessionDek, SESSION_KEY_AAD)
+            val wrappedDek = try {
+                masterKeyCipher.wrap(sessionDek, SESSION_KEY_AAD)
+            } catch (e: KeyInvalidatedException) {
+                if (allowKeyResetOnInvalidation && masterKeyCipher.deleteKey()) {
+                    // Only the dedicated Supabase session alias is rotated — NEVER the vault master key.
+                    clearLocked()
+                    masterKeyCipher.wrap(sessionDek, SESSION_KEY_AAD)
+                } else {
+                    throw e
+                }
+            }
+
             val encryptedPayload = VaultCryptoEngine.encryptBytes(
                 keyBytes = sessionDek,
                 plaintext = plaintextBytes,
                 associatedData = SESSION_PAYLOAD_AAD
             )
-            val envelope = JSONObject().apply {
+            val envelopeJson = JSONObject().apply {
                 put("v", ENVELOPE_VERSION)
                 put("wrappedDek", Base64.encodeToString(wrappedDek, Base64.NO_WRAP))
                 put("payload", Base64.encodeToString(encryptedPayload, Base64.NO_WRAP))
             }.toString()
+            envelopeBytes = envelopeJson.toByteArray(StandardCharsets.UTF_8)
 
-            val tempFile = File(parent, "${storageFile.name}.tmp")
-            tempFile.writeBytes(envelope.toByteArray(StandardCharsets.UTF_8))
-            if (!tempFile.renameTo(storageFile)) {
-                storageFile.writeBytes(tempFile.readBytes())
-                tempFile.delete()
+            tempFile = File.createTempFile(TEMP_PREFIX, TEMP_SUFFIX, parent)
+            FileOutputStream(tempFile).use { fos ->
+                fos.write(envelopeBytes)
+                fos.flush()
+                fos.fd.sync()
             }
+
+            fileMover(tempFile, storageFile)
+        } catch (ce: CancellationException) {
+            throw ce
         } finally {
             plaintextBytes.fill(0)
             sessionDek.fill(0)
+            envelopeBytes?.fill(0)
+            if (tempFile != null && tempFile.exists()) {
+                runCatching { tempFile.delete() }
+            }
         }
     }
 
-    override fun load(): AuthSession? {
+    private fun loadLocked(): AuthSession? {
         if (!storageFile.exists() || !storageFile.isFile) return null
         return try {
             val envelope = JSONObject(String(storageFile.readBytes(), StandardCharsets.UTF_8))
             if (envelope.optInt("v", -1) != ENVELOPE_VERSION) {
-                clear()
+                clearLocked()
                 return null
             }
             val wrappedDek = Base64.decode(envelope.getString("wrappedDek"), Base64.NO_WRAP)
@@ -108,7 +171,7 @@ class KeystoreEncryptedSessionStore(
                     val userId = json.optString("userId", "")
                     val email = json.optString("email", "")
                     if (accessToken.isBlank() || refreshToken.isBlank() || userId.isBlank() || email.isBlank()) {
-                        clear()
+                        clearLocked()
                         return null
                     }
                     AuthSession(
@@ -128,26 +191,37 @@ class KeystoreEncryptedSessionStore(
             } finally {
                 sessionDek.fill(0)
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Exception) {
-            // Corrupted or Keystore-invalidated session file — fail closed by clearing it.
-            clear()
+            // Corrupted, tampered, or Keystore-invalidated session file — fail closed by clearing it.
+            // Never fall back to plaintext storage or a software key.
+            clearLocked()
             null
         }
     }
 
-    override fun clear() {
+    private fun clearLocked() {
         runCatching {
             if (storageFile.exists()) {
-                // Overwrite before deleting on a best-effort basis.
                 val length = storageFile.length().coerceIn(0L, 64_000L).toInt()
                 if (length > 0) {
-                    storageFile.writeBytes(ByteArray(length))
+                    FileOutputStream(storageFile).use { fos ->
+                        fos.write(ByteArray(length))
+                        fos.flush()
+                        fos.fd.sync()
+                    }
                 }
                 storageFile.delete()
             }
-            val tmp = storageFile.parentFile?.let { File(it, "${storageFile.name}.tmp") }
-            if (tmp != null && tmp.exists()) {
-                tmp.delete()
+            storageFile.parentFile?.listFiles()?.forEach { file ->
+                if (file.isFile && (
+                        file.name == "${storageFile.name}.tmp" ||
+                            (file.name.startsWith(TEMP_PREFIX) && file.name.endsWith(TEMP_SUFFIX))
+                        )
+                ) {
+                    runCatching { file.delete() }
+                }
             }
         }
     }
@@ -156,22 +230,49 @@ class KeystoreEncryptedSessionStore(
         const val SECURE_AUTH_DIR = "secure_auth"
         const val SESSION_FILE_NAME = "supabase_session.enc"
         const val SESSION_KEYSTORE_ALIAS = "keystack_supabase_session_key_v1"
+        private const val TEMP_PREFIX = "supabase_session.tmp."
+        private const val TEMP_SUFFIX = ".part"
         private const val ENVELOPE_VERSION = 1
         private val SESSION_KEY_AAD = "keystack:auth:session_dek:v1".toByteArray(StandardCharsets.UTF_8)
         private val SESSION_PAYLOAD_AAD = "keystack:auth:session_payload:v1".toByteArray(StandardCharsets.UTF_8)
+
+        internal fun atomicReplaceFile(source: File, target: File) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                try {
+                    Files.move(
+                        source.toPath(),
+                        target.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE
+                    )
+                } catch (_: AtomicMoveNotSupportedException) {
+                    Files.move(
+                        source.toPath(),
+                        target.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING
+                    )
+                }
+            } else if (!source.renameTo(target)) {
+                throw IOException("Failed to atomically replace session file.")
+            }
+        }
     }
 }
 
 /**
- * In-memory [SessionStore] strictly for JVM unit tests.
+ * Thread-safe in-memory [SessionStore] strictly for JVM unit tests.
  */
 class InMemorySessionStore : SessionStore {
+    private val mutex = Mutex()
     private var saved: AuthSession? = null
-    override fun save(session: AuthSession) {
-        saved = session
+
+    override suspend fun save(session: AuthSession) {
+        mutex.withLock { saved = session }
     }
-    override fun load(): AuthSession? = saved
-    override fun clear() {
-        saved = null
+
+    override suspend fun load(): AuthSession? = mutex.withLock { saved }
+
+    override suspend fun clear() {
+        mutex.withLock { saved = null }
     }
 }

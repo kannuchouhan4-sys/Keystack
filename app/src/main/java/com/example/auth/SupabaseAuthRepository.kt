@@ -171,7 +171,19 @@ class SupabaseAuthRepository(
             when (val response = apiClient.verifyEmailOtp(normalizedEmail, cleanCode)) {
                 is AuthResult.Success -> {
                     val session = response.value
-                    saveSessionLocked(session)
+                    try {
+                        saveSessionLocked(session)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Exception) {
+                        logger.logEvent("otp_verify_storage_failure", "mode=${mode.name}")
+                        return AuthResult.Failure(
+                            AuthError(
+                                kind = AuthErrorKind.STORAGE_ERROR,
+                                message = "Unable to securely save your session on this device. Please try again."
+                            )
+                        )
+                    }
                     cooldownUntilEpochSeconds = 0L
                     logger.logEvent(
                         "otp_verify_success",
@@ -231,12 +243,17 @@ class SupabaseAuthRepository(
                     }
                     is AuthResult.Failure -> {
                         if (refreshed.error.kind == AuthErrorKind.NETWORK_UNAVAILABLE ||
-                            refreshed.error.kind == AuthErrorKind.SERVICE_UNAVAILABLE
+                            refreshed.error.kind == AuthErrorKind.SERVICE_UNAVAILABLE ||
+                            refreshed.error.kind == AuthErrorKind.STORAGE_ERROR
                         ) {
                             sessionState = AccountSessionState.Authenticated(
                                 user = stored.user,
                                 isOffline = true,
-                                statusNotice = "Offline — local vault remains available."
+                                statusNotice = if (refreshed.error.kind == AuthErrorKind.STORAGE_ERROR) {
+                                    "Session update could not be saved locally."
+                                } else {
+                                    "Offline — local vault remains available."
+                                }
                             )
                             SessionRestoreResult.UnavailableOffline(
                                 cachedUser = stored.user,
@@ -255,10 +272,25 @@ class SupabaseAuthRepository(
             when (val userResult = apiClient.fetchUser(stored.accessToken)) {
                 is AuthResult.Success -> {
                     val refreshedSession = stored.copy(user = userResult.value)
-                    inMemorySession = refreshedSession
-                    sessionStore.save(refreshedSession)
-                    sessionState = AccountSessionState.Authenticated(user = refreshedSession.user, isOffline = false)
-                    SessionRestoreResult.Restored(refreshedSession.user)
+                    try {
+                        sessionStore.save(refreshedSession)
+                        inMemorySession = refreshedSession
+                        sessionState = AccountSessionState.Authenticated(user = refreshedSession.user, isOffline = false)
+                        SessionRestoreResult.Restored(refreshedSession.user)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Exception) {
+                        logger.logEvent("session_restore_storage_failure", "persisted=false")
+                        sessionState = AccountSessionState.Authenticated(
+                            user = stored.user,
+                            isOffline = true,
+                            statusNotice = "Session update could not be saved locally."
+                        )
+                        SessionRestoreResult.UnavailableOffline(
+                            cachedUser = stored.user,
+                            message = "Unable to update the encrypted session file on this device."
+                        )
+                    }
                 }
                 is AuthResult.Failure -> {
                     when (userResult.error.kind) {
@@ -268,12 +300,17 @@ class SupabaseAuthRepository(
                                 is AuthResult.Success -> SessionRestoreResult.Restored(refreshed.value.user)
                                 is AuthResult.Failure -> {
                                     if (refreshed.error.kind == AuthErrorKind.NETWORK_UNAVAILABLE ||
-                                        refreshed.error.kind == AuthErrorKind.SERVICE_UNAVAILABLE
+                                        refreshed.error.kind == AuthErrorKind.SERVICE_UNAVAILABLE ||
+                                        refreshed.error.kind == AuthErrorKind.STORAGE_ERROR
                                     ) {
                                         sessionState = AccountSessionState.Authenticated(
                                             user = stored.user,
                                             isOffline = true,
-                                            statusNotice = "Offline — local vault remains available."
+                                            statusNotice = if (refreshed.error.kind == AuthErrorKind.STORAGE_ERROR) {
+                                                "Session update could not be saved locally."
+                                            } else {
+                                                "Offline — local vault remains available."
+                                            }
                                         )
                                         SessionRestoreResult.UnavailableOffline(stored.user, refreshed.error.message)
                                     } else {
@@ -318,7 +355,8 @@ class SupabaseAuthRepository(
                 is AuthResult.Success -> AuthResult.Success(result.value.user)
                 is AuthResult.Failure -> {
                     if (result.error.kind != AuthErrorKind.NETWORK_UNAVAILABLE &&
-                        result.error.kind != AuthErrorKind.SERVICE_UNAVAILABLE
+                        result.error.kind != AuthErrorKind.SERVICE_UNAVAILABLE &&
+                        result.error.kind != AuthErrorKind.STORAGE_ERROR
                     ) {
                         clearSessionInternal()
                         sessionState = AccountSessionState.SessionExpired(result.error.message)
@@ -381,8 +419,20 @@ class SupabaseAuthRepository(
     private suspend fun refreshInternal(refreshToken: String): AuthResult<AuthSession> {
         return when (val result = apiClient.refreshSession(refreshToken)) {
             is AuthResult.Success -> {
+                try {
+                    sessionStore.save(result.value)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
+                    logger.logEvent("session_refresh_storage_failure", "persisted=false")
+                    return AuthResult.Failure(
+                        AuthError(
+                            kind = AuthErrorKind.STORAGE_ERROR,
+                            message = "Unable to securely save the refreshed session on this device."
+                        )
+                    )
+                }
                 inMemorySession = result.value
-                sessionStore.save(result.value)
                 sessionState = AccountSessionState.Authenticated(user = result.value.user, isOffline = false)
                 logger.logEvent("session_refresh_success", "verified=${result.value.user.emailVerified}")
                 result
@@ -397,15 +447,15 @@ class SupabaseAuthRepository(
     private suspend fun saveSessionLocked(session: AuthSession) {
         sessionMutex.lock()
         try {
-            inMemorySession = session
             sessionStore.save(session)
+            inMemorySession = session
             sessionState = AccountSessionState.Authenticated(user = session.user, isOffline = false)
         } finally {
             sessionMutex.unlock()
         }
     }
 
-    private fun clearSessionInternal() {
+    private suspend fun clearSessionInternal() {
         inMemorySession = null
         cooldownUntilEpochSeconds = 0L
         sessionStore.clear()

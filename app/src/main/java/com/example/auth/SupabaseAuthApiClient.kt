@@ -2,6 +2,7 @@ package com.example.auth
 
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -170,6 +171,8 @@ class OkHttpSupabaseAuthApiClient(
                 onSuccessCandidate(code, body, retryAfter)?.let { return it }
                 AuthResult.Failure(mapHttpError(code, body, retryAfter, isRefreshCall))
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: IOException) {
             AuthResult.Failure(
                 AuthError(
