@@ -8,5 +8,9 @@
     <exclude domain="database" path="keystack_vault.db-wal" />
     <exclude domain="database" path="keystack_vault.db-shm" />
     <exclude domain="database" path="keystack_vault.db-journal" />
+    <exclude domain="database" path="androidx.work.workdb" />
+    <exclude domain="database" path="androidx.work.workdb-wal" />
+    <exclude domain="database" path="androidx.work.workdb-shm" />
+    <exclude domain="database" path="androidx.work.workdb-journal" />
     <exclude domain="sharedpref" path="." />
 </full-backup-content>

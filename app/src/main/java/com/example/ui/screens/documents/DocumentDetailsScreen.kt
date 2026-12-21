@@ -41,6 +41,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -412,11 +413,11 @@ private fun EditMetadataBottomSheet(
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var name by rememberSaveable(document.id) { mutableStateOf(document.name) }
-    var category by rememberSaveable(document.id) { mutableStateOf(document.category) }
-    var type by rememberSaveable(document.id) { mutableStateOf(document.type) }
-    var docNumber by rememberSaveable(document.id) { mutableStateOf(document.documentNumber) }
-    var notes by rememberSaveable(document.id) { mutableStateOf(document.notes) }
+    var name by remember(document.id) { mutableStateOf(document.name) }
+    var category by remember(document.id) { mutableStateOf(document.category) }
+    var type by remember(document.id) { mutableStateOf(document.type) }
+    var docNumber by remember(document.id) { mutableStateOf(document.documentNumber) }
+    var notes by remember(document.id) { mutableStateOf(document.notes) }
     var showCategorySheet by rememberSaveable { mutableStateOf(false) }
     var showTypeSheet by rememberSaveable { mutableStateOf(false) }
 

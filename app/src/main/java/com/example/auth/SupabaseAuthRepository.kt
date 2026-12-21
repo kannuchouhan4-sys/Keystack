@@ -574,10 +574,35 @@ class SupabaseAuthRepository(
         }
 
         return try {
+            val activeSession = run {
+                sessionMutex.lock()
+                try {
+                    inMemorySession ?: sessionStore.load()
+                } finally {
+                    sessionMutex.unlock()
+                }
+            }
+            if (activeSession == null) {
+                return AuthResult.Failure(
+                    AuthError(
+                        AuthErrorKind.SESSION_EXPIRED,
+                        "Sign in to your account before verifying an email change."
+                    )
+                )
+            }
             logger.logEvent("email_change_verify_start", "type=email_change")
             when (val response = apiClient.verifyEmailChangeOtp(normalizedNewEmail, cleanCode)) {
                 is AuthResult.Success -> {
                     val confirmedSession = response.value
+                    if (confirmedSession.user.userId != activeSession.user.userId) {
+                        logger.logEvent("email_change_verify_user_mismatch", "rejected=true")
+                        return AuthResult.Failure(
+                            AuthError(
+                                AuthErrorKind.UNKNOWN,
+                                "Verification response did not match the signed-in account. Please sign in again."
+                            )
+                        )
+                    }
                     try {
                         saveSessionLocked(confirmedSession)
                     } catch (ce: CancellationException) {

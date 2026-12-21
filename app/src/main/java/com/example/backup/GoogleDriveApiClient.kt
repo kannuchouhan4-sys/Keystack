@@ -150,7 +150,14 @@ class OkHttpDriveAppDataClient(
     ): List<BackupDriveFile> = withContext(Dispatchers.IO) {
         val results = mutableListOf<BackupDriveFile>()
         var pageToken: String? = null
-        val escapedPrefix = namePrefix?.replace("'", "\\'")
+        val escapedPrefix = namePrefix
+            ?.also { prefix ->
+                if (prefix.any { it.code < 0x20 || it.code == 0x7F }) {
+                    throw DriveHttpException(400, "Invalid control character in backup search prefix.")
+                }
+            }
+            ?.replace("\\", "\\\\")
+            ?.replace("'", "\\'")
         val query = if (!escapedPrefix.isNullOrBlank()) {
             "name contains '$escapedPrefix' and trashed = false"
         } else {
@@ -246,7 +253,7 @@ class OkHttpDriveAppDataClient(
             .addPart(contentBody)
             .build()
 
-        val url = "$DRIVE_UPLOAD_BASE/files/$fileId".toHttpUrl().newBuilder()
+        val url = buildFileUrl(DRIVE_UPLOAD_BASE, fileId)
             .addQueryParameter("uploadType", "multipart")
             .addQueryParameter("fields", "id,name,size,modifiedTime,appProperties")
             .build()
@@ -266,7 +273,7 @@ class OkHttpDriveAppDataClient(
         destinationFile: File,
         onBytesRead: (Long) -> Unit
     ): Long = withContext(Dispatchers.IO) {
-        val url = "$DRIVE_API_BASE/files/$fileId".toHttpUrl().newBuilder()
+        val url = buildFileUrl(DRIVE_API_BASE, fileId)
             .addQueryParameter("alt", "media")
             .build()
         val request = Request.Builder()
@@ -308,7 +315,7 @@ class OkHttpDriveAppDataClient(
         fileId: String,
         maxBytes: Long
     ): ByteArray = withContext(Dispatchers.IO) {
-        val url = "$DRIVE_API_BASE/files/$fileId".toHttpUrl().newBuilder()
+        val url = buildFileUrl(DRIVE_API_BASE, fileId)
             .addQueryParameter("alt", "media")
             .build()
         val request = Request.Builder()
@@ -348,7 +355,7 @@ class OkHttpDriveAppDataClient(
         accessToken: String,
         fileId: String
     ): BackupDriveFile = withContext(Dispatchers.IO) {
-        val url = "$DRIVE_API_BASE/files/$fileId".toHttpUrl().newBuilder()
+        val url = buildFileUrl(DRIVE_API_BASE, fileId)
             .addQueryParameter("fields", "id,name,size,modifiedTime,appProperties")
             .build()
         val request = Request.Builder()
@@ -363,8 +370,9 @@ class OkHttpDriveAppDataClient(
         accessToken: String,
         fileId: String
     ) = withContext(Dispatchers.IO) {
+        val url = buildFileUrl(DRIVE_API_BASE, fileId).build()
         val request = Request.Builder()
-            .url("$DRIVE_API_BASE/files/$fileId")
+            .url(url)
             .header("Authorization", "Bearer $accessToken")
             .delete()
             .build()
@@ -378,6 +386,22 @@ class OkHttpDriveAppDataClient(
         } catch (e: IOException) {
             throw DriveNetworkException("Network error while deleting file from Google Drive.", e)
         }
+    }
+
+    private fun buildFileUrl(baseUrl: String, fileId: String): okhttp3.HttpUrl.Builder {
+        val cleanId = fileId.trim()
+        if (cleanId.isEmpty() ||
+            cleanId == "." ||
+            cleanId == ".." ||
+            cleanId.contains('/') ||
+            cleanId.contains('\\') ||
+            cleanId.any { it.code < 0x20 || it.code == 0x7F }
+        ) {
+            throw DriveHttpException(400, "Invalid Google Drive file identifier.")
+        }
+        return baseUrl.toHttpUrl().newBuilder()
+            .addPathSegment("files")
+            .addPathSegment(cleanId)
     }
 
     private fun executeMultipartUpload(

@@ -251,6 +251,8 @@ class EncryptedDocumentRepository(
                     lastActiveAtMillis = entity.lastActiveAtMillis
                 )
             )
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -266,6 +268,8 @@ class EncryptedDocumentRepository(
             profileDao.updateLastActive(target.profileId, System.currentTimeMillis())
             _activeProfileId.value = target.profileId
             Result.success(Unit)
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -769,6 +773,10 @@ class EncryptedDocumentRepository(
                 ) + list
             }
             Result.success(savedDoc)
+        } catch (ce: CancellationException) {
+            runCatching { tempEncryptedFile?.delete() }
+            runCatching { finalEncryptedFile?.delete() }
+            throw ce
         } catch (e: Exception) {
             // Clean up any partial/uncommitted encrypted files immediately on failure
             runCatching { tempEncryptedFile?.delete() }
@@ -836,6 +844,8 @@ class EncryptedDocumentRepository(
                 ) + list
             }
             Result.success(updated)
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -847,6 +857,8 @@ class EncryptedDocumentRepository(
                 val entity = documentDao.getDocumentForProfile(profileId, documentId)
                     ?: return@withContext Result.failure(IOException("Document not found."))
                 Result.success(decryptEntityOrThrow(entity))
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 Result.failure(e)
             }
@@ -862,7 +874,7 @@ class EncryptedDocumentRepository(
                 val attachment = doc.attachment
                     ?: return@withContext Result.failure(IOException("No encrypted attachment found for this document."))
 
-                val encryptedFile = File(profileStorageDir(profileId), entity.encryptedFileName)
+                val encryptedFile = resolveConfinedProfileFile(profileStorageDir(profileId), entity.encryptedFileName)
                 if (!encryptedFile.exists()) {
                     return@withContext Result.failure(IOException("Encrypted document file is missing."))
                 }
@@ -896,6 +908,9 @@ class EncryptedDocumentRepository(
                         documentName = doc.name
                     )
                 )
+            } catch (ce: CancellationException) {
+                runCatching { tempFile?.delete() }
+                throw ce
             } catch (e: Exception) {
                 runCatching { tempFile?.delete() }
                 Result.failure(e)
@@ -920,7 +935,7 @@ class EncryptedDocumentRepository(
                     ?: return@withContext Result.failure(NoSuchElementException("Document not found in this profile."))
                 val label = runCatching { decryptEntityOrThrow(entity).name }.getOrNull() ?: "Document"
                 val profileDir = profileStorageDir(profileId)
-                val originalFile = File(profileDir, entity.encryptedFileName)
+                val originalFile = resolveConfinedProfileFile(profileDir, entity.encryptedFileName)
                 val fileExisted = originalFile.exists()
                 var tombstoneFile: File? = null
 
@@ -1740,6 +1755,25 @@ class EncryptedDocumentRepository(
             if (syncError != null) {
                 throw syncError
             }
+        }
+
+        private fun resolveConfinedProfileFile(profileDir: File, fileName: String): File {
+            if (fileName.isBlank() ||
+                fileName == "." ||
+                fileName == ".." ||
+                fileName.contains('/') ||
+                fileName.contains('\\') ||
+                fileName.contains('\u0000')
+            ) {
+                throw IOException("Invalid encrypted document filename.")
+            }
+            val candidate = File(profileDir, fileName)
+            val parentCanonical = profileDir.canonicalPath
+            val prefix = if (parentCanonical.endsWith(File.separator)) parentCanonical else parentCanonical + File.separator
+            if (!candidate.canonicalPath.startsWith(prefix)) {
+                throw IOException("Encrypted document path escapes profile storage directory.")
+            }
+            return candidate
         }
 
         fun createDefault(

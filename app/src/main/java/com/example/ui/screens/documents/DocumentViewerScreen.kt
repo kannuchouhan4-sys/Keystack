@@ -97,11 +97,16 @@ fun DocumentViewerScreen(
     var decryptedFile by remember { mutableStateOf<DecryptedViewerFile?>(null) }
     var showSecurityInfo by remember { mutableStateOf(false) }
 
-    // Apply FLAG_SECURE only while this sensitive viewer screen is mounted
+    // Apply FLAG_SECURE while this sensitive viewer screen is mounted without clearing a pre-existing flag
     DisposableEffect(activity) {
-        activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        val window = activity?.window
+        val wasSecure = window != null &&
+            (window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE) != 0
+        window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         onDispose {
-            activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            if (!wasSecure) {
+                window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }
         }
     }
 

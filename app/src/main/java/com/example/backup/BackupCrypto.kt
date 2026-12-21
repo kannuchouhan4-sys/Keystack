@@ -36,6 +36,8 @@ object BackupCrypto {
         "recoverykey",
         "rawdek",
         "accesstoken",
+        "refreshtoken",
+        "refresh_token",
         "hwivb64"
     )
 

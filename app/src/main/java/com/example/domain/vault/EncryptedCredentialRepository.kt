@@ -12,6 +12,7 @@ import com.example.security.VaultCryptoEngine
 import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -121,6 +122,8 @@ class EncryptedCredentialRepository(
                     encryptionVersion = VaultCryptoEngine.ENCRYPTION_VERSION
                 )
             )
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -134,6 +137,8 @@ class EncryptedCredentialRepository(
             val entity = credentialDao.getCredentialForProfile(profileId, credentialId)
                 ?: return@withContext Result.failure(IOException("Credential not found in this profile."))
             Result.success(decryptEntityOrThrow(entity))
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -148,6 +153,8 @@ class EncryptedCredentialRepository(
                 ?: return@withContext Result.failure(NoSuchElementException("Credential not found in this profile."))
             credentialDao.deleteCredentialForProfile(profileId, credentialId)
             Result.success(Unit)
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -156,6 +163,8 @@ class EncryptedCredentialRepository(
     private suspend fun decryptEntitySafely(entity: EncryptedCredentialEntity): VaultCredential {
         return try {
             decryptEntityOrThrow(entity)
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             VaultCredential(
                 id = entity.credentialId,

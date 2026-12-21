@@ -15,6 +15,7 @@ import com.example.security.VaultCryptoException
 import java.nio.charset.StandardCharsets
 import java.security.SecureRandom
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -185,7 +186,11 @@ class ProfileAuthRepository(
             keyManager.unlockWithDek(profileId, dek)
 
             Result.success(ProfileRegistrationResult(profileId = profileId, formattedRecoveryKey = recoveryKey))
+        } catch (ce: CancellationException) {
+            runCatching { pinHardwareKeyCipher?.deleteKey(profileId) }
+            throw ce
         } catch (e: Exception) {
+            runCatching { pinHardwareKeyCipher?.deleteKey(profileId) }
             Result.failure(e)
         } finally {
             dek.fill(0)
@@ -268,6 +273,8 @@ class ProfileAuthRepository(
             keyManager.unlockWithDek(profileId, dek)
 
             Result.success(ProfileRegistrationResult(profileId = profileId, formattedRecoveryKey = recoveryKey))
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             Result.failure(e)
         } finally {
@@ -380,6 +387,8 @@ class ProfileAuthRepository(
             profileDao.updateLastActive(profileId, nowMillis)
             keyManager.unlockWithDek(profileId, decryptedDek)
             Result.success(Unit)
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             Result.failure(e)
         } finally {
@@ -402,6 +411,8 @@ class ProfileAuthRepository(
                 ?: return@withContext Result.failure(VaultCryptoException("No recovery key is configured for this profile."))
             val dek = ProfileKeyEnvelopes.unwrapDekWithRecoveryKey(profileId, recoveryInput, envelope)
             Result.success(dek)
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -418,14 +429,20 @@ class ProfileAuthRepository(
         newSecretChars: CharArray
     ): Result<Unit> = withContext(Dispatchers.IO) {
         try {
+            if (newSecretChars.isEmpty()) {
+                return@withContext Result.failure(IllegalArgumentException("PIN or password must not be empty."))
+            }
+            if (recoveredDek.size != 32) {
+                return@withContext Result.failure(VaultCryptoException("Recovered encryption key has invalid length."))
+            }
             val entity = profileDao.getProfileById(profileId)
                 ?: return@withContext Result.failure(IllegalArgumentException("Profile not found."))
-            // Recovery can safely recreate a missing/invalidated hardware key while keeping the exact DEK.
-            pinHardwareKeyCipher?.deleteKey(profileId)
+            // Preserve the existing hardware key unless it is genuinely invalidated.
             val newPinEnvelope = wrapPinEnvelopeWithOptionalHardware(
                 profileId = profileId,
                 secretChars = newSecretChars,
-                dekBytes = recoveredDek
+                dekBytes = recoveredDek,
+                recreateIfInvalidated = true
             )
             verifyEnvelopeMatchesDek(profileId, newSecretChars.copyOf(), newPinEnvelope, recoveredDek, isRecovery = false)
 
@@ -449,6 +466,8 @@ class ProfileAuthRepository(
 
             keyManager.unlockWithDek(profileId, recoveredDek)
             Result.success(Unit)
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             Result.failure(e)
         } finally {
@@ -501,6 +520,8 @@ class ProfileAuthRepository(
                 profileDao.updateEncryptedProfileInfo(profileId, updatedEnc)
             }
             Result.success(Unit)
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             Result.failure(e)
         } finally {
@@ -523,6 +544,8 @@ class ProfileAuthRepository(
             }
             profileDao.updateRecoveryEnvelope(profileId, newEnvelope, verified = false)
             Result.success(newRecoveryKey)
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -563,6 +586,8 @@ class ProfileAuthRepository(
                     decryptProfileDetailsOrNull(profileId, encrypted, dek)
                 }
                 Result.success(details)
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 Result.failure(e)
             }
@@ -623,6 +648,8 @@ class ProfileAuthRepository(
 
             profileDao.updateEncryptedProfileInfo(profileId, updatedDetailsAndCipher.second)
             Result.success(updatedDetailsAndCipher.first)
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -705,7 +732,8 @@ class ProfileAuthRepository(
     private fun wrapPinEnvelopeWithOptionalHardware(
         profileId: String,
         secretChars: CharArray,
-        dekBytes: ByteArray
+        dekBytes: ByteArray,
+        recreateIfInvalidated: Boolean = false
     ): String {
         val hwCipher = pinHardwareKeyCipher
         if (hwCipher != null) {
@@ -717,6 +745,20 @@ class ProfileAuthRepository(
                     pinHardwareKeyCipher = hwCipher,
                     iterations = kdfIterations
                 )
+            } catch (invalidated: PinHardwareKeyInvalidatedException) {
+                if (!recreateIfInvalidated) throw invalidated
+                hwCipher.deleteKey(profileId)
+                try {
+                    return ProfileKeyEnvelopes.wrapDekWithSecretAndHardware(
+                        profileId = profileId,
+                        secretChars = secretChars,
+                        dekBytes = dekBytes,
+                        pinHardwareKeyCipher = hwCipher,
+                        iterations = kdfIterations
+                    )
+                } catch (_: PinHardwareUnavailableException) {
+                    // Honest fallback: device Keystore unavailable; envelope records hwBound=false.
+                }
             } catch (_: PinHardwareUnavailableException) {
                 // Honest fallback: device Keystore unavailable; envelope records hwBound=false.
             }

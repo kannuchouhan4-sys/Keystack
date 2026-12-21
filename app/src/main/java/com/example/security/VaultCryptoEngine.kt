@@ -123,6 +123,9 @@ object VaultCryptoEngine {
         chunkSize: Int = DEFAULT_CHUNK_SIZE
     ): Long {
         validateKeyLength(keyBytes)
+        if (chunkSize <= 0 || chunkSize > 16 * 1024 * 1024) {
+            throw VaultCryptoException("Invalid encrypted chunk size.")
+        }
         val keySpec = SecretKeySpec(keyBytes, "AES")
         val bufferedIn = BufferedInputStream(input)
         val dataOut = DataOutputStream(BufferedOutputStream(output))
@@ -134,43 +137,48 @@ object VaultCryptoEngine {
         val currentBuffer = ByteArray(chunkSize)
         val nextBuffer = ByteArray(chunkSize)
 
-        var currentRead = readFullyUpTo(bufferedIn, currentBuffer)
-        if (currentRead == 0) {
-            // Empty streams are rejected by caller; never write empty documents.
-            throw VaultCryptoException("Selected file is empty.")
-        }
-
-        var totalPlaintextBytes = 0L
-        var chunkIndex = 0
-
-        while (currentRead > 0) {
-            val nextRead = readFullyUpTo(bufferedIn, nextBuffer)
-            val isFinal = nextRead <= 0
-
-            val nonce = ByteArray(NONCE_LENGTH_BYTES).also { secureRandom.nextBytes(it) }
-            val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
-            cipher.init(Cipher.ENCRYPT_MODE, keySpec, GCMParameterSpec(GCM_TAG_BITS, nonce))
-            cipher.updateAAD(fileChunkAad(profileId, documentId, chunkIndex, isFinal))
-            val ciphertext = cipher.doFinal(currentBuffer, 0, currentRead)
-
-            dataOut.writeByte(if (isFinal) 1 else 0)
-            dataOut.writeByte(nonce.size)
-            dataOut.write(nonce)
-            dataOut.writeInt(ciphertext.size)
-            dataOut.write(ciphertext)
-
-            totalPlaintextBytes += currentRead
-            chunkIndex++
-
-            if (isFinal) {
-                break
+        return try {
+            var currentRead = readFullyUpTo(bufferedIn, currentBuffer)
+            if (currentRead == 0) {
+                // Empty streams are rejected by caller; never write empty documents.
+                throw VaultCryptoException("Selected file is empty.")
             }
-            System.arraycopy(nextBuffer, 0, currentBuffer, 0, nextRead)
-            currentRead = nextRead
-        }
 
-        dataOut.flush()
-        return totalPlaintextBytes
+            var totalPlaintextBytes = 0L
+            var chunkIndex = 0
+
+            while (currentRead > 0) {
+                val nextRead = readFullyUpTo(bufferedIn, nextBuffer)
+                val isFinal = nextRead <= 0
+
+                val nonce = ByteArray(NONCE_LENGTH_BYTES).also { secureRandom.nextBytes(it) }
+                val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+                cipher.init(Cipher.ENCRYPT_MODE, keySpec, GCMParameterSpec(GCM_TAG_BITS, nonce))
+                cipher.updateAAD(fileChunkAad(profileId, documentId, chunkIndex, isFinal))
+                val ciphertext = cipher.doFinal(currentBuffer, 0, currentRead)
+
+                dataOut.writeByte(if (isFinal) 1 else 0)
+                dataOut.writeByte(nonce.size)
+                dataOut.write(nonce)
+                dataOut.writeInt(ciphertext.size)
+                dataOut.write(ciphertext)
+
+                totalPlaintextBytes += currentRead
+                chunkIndex++
+
+                if (isFinal) {
+                    break
+                }
+                System.arraycopy(nextBuffer, 0, currentBuffer, 0, nextRead)
+                currentRead = nextRead
+            }
+
+            dataOut.flush()
+            totalPlaintextBytes
+        } finally {
+            currentBuffer.fill(0)
+            nextBuffer.fill(0)
+        }
     }
 
     /**
@@ -237,8 +245,12 @@ object VaultCryptoEngine {
                     throw VaultCryptoException("Document authentication failed: file may be corrupted or tampered with.", e)
                 }
 
-                bufferedOut.write(plaintext)
-                totalDecrypted += plaintext.size
+                try {
+                    bufferedOut.write(plaintext)
+                    totalDecrypted += plaintext.size
+                } finally {
+                    plaintext.fill(0)
+                }
                 chunkIndex++
                 sawFinal = isFinal
             }

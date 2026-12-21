@@ -27,12 +27,15 @@ class ProfileKeyManager(
     private val masterKeyCipher: MasterKeyCipher
 ) {
 
+    private val stateLock = Any()
     private val unlockedDeks = ConcurrentHashMap<String, ByteArray>()
 
     private val _unlockedProfileId = MutableStateFlow<String?>(null)
     val unlockedProfileId: StateFlow<String?> = _unlockedProfileId.asStateFlow()
 
-    fun isProfileUnlocked(profileId: String): Boolean = unlockedDeks.containsKey(profileId)
+    fun isProfileUnlocked(profileId: String): Boolean = synchronized(stateLock) {
+        unlockedDeks.containsKey(profileId)
+    }
 
     /**
      * Unlocks [profileId] in memory using a DEK genuinely decrypted by PIN/password, recovery key,
@@ -42,19 +45,29 @@ class ProfileKeyManager(
         if (dekBytes.size != 32) {
             throw VaultCryptoException("Invalid DEK length.")
         }
-        lockAll()
-        unlockedDeks[profileId] = dekBytes.copyOf()
-        _unlockedProfileId.value = profileId
+        synchronized(stateLock) {
+            lockAllLocked()
+            unlockedDeks[profileId] = dekBytes.copyOf()
+            _unlockedProfileId.value = profileId
+        }
     }
 
     fun lockProfile(profileId: String) {
-        unlockedDeks.remove(profileId)?.fill(0)
-        if (_unlockedProfileId.value == profileId) {
-            _unlockedProfileId.value = null
+        synchronized(stateLock) {
+            unlockedDeks.remove(profileId)?.fill(0)
+            if (_unlockedProfileId.value == profileId) {
+                _unlockedProfileId.value = null
+            }
         }
     }
 
     fun lockAll() {
+        synchronized(stateLock) {
+            lockAllLocked()
+        }
+    }
+
+    private fun lockAllLocked() {
         val keys = unlockedDeks.keys.toList()
         keys.forEach { key ->
             unlockedDeks.remove(key)?.fill(0)
@@ -72,9 +85,10 @@ class ProfileKeyManager(
         allowLegacyUnsecured: Boolean = false,
         block: (ByteArray) -> T
     ): T {
-        val sessionDek = unlockedDeks[profileId]
-        if (sessionDek != null) {
-            val copy = sessionDek.copyOf()
+        val copy = synchronized(stateLock) {
+            unlockedDeks[profileId]?.copyOf()
+        }
+        if (copy != null) {
             return try {
                 block(copy)
             } finally {
@@ -105,8 +119,9 @@ class ProfileKeyManager(
      * Returns a defensive copy of an already-unlocked session DEK strictly for encrypting
      * into a hardware-gated BiometricPrompt CryptoObject envelope. Caller MUST zero it.
      */
-    fun copyUnlockedDekOrNull(profileId: String): ByteArray? =
+    fun copyUnlockedDekOrNull(profileId: String): ByteArray? = synchronized(stateLock) {
         unlockedDeks[profileId]?.copyOf()
+    }
 
     /**
      * One-time unwrap used strictly while migrating a legacy unsecured profile to PIN/password

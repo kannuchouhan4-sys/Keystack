@@ -14,6 +14,7 @@ import com.example.data.local.ProfileEntity
 import com.example.domain.auth.AutoLockTimeout
 import com.example.domain.auth.ProfileSecurityMethod
 import com.example.security.PinHardwareKeyCipher
+import com.example.security.PinHardwareKeyInvalidatedException
 import com.example.security.PinHardwareUnavailableException
 import com.example.security.ProfileKeyEnvelopes
 import com.example.security.ProfileKeyManager
@@ -24,7 +25,9 @@ import java.io.IOException
 import java.io.OutputStream
 import java.nio.charset.StandardCharsets
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -72,6 +75,8 @@ class EncryptedBackupRepository(
         try {
             val token = requireAccessToken()
             Result.success(driveClient.fetchAccountInfo(token))
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -123,7 +128,7 @@ class EncryptedBackupRepository(
             val backupId = "bkp_${nowMillis()}_${UUID.randomUUID().toString().replace("-", "").take(10)}"
             currentBackupId = backupId
             val plans = docs.map { doc ->
-                val encFile = File(profileDir, doc.encryptedFileName)
+                val encFile = resolveConfinedChild(profileDir, doc.encryptedFileName)
                 if (!encFile.exists() || !encFile.isFile) {
                     throw IOException("Encrypted document file is missing on device and cannot be backed up.")
                 }
@@ -431,6 +436,9 @@ class EncryptedBackupRepository(
                     prunedBackupsCount = pruned
                 )
             )
+        } catch (ce: CancellationException) {
+            onProgress(BackupProgressState(isRunning = false, stage = BackupStage.IDLE))
+            throw ce
         } catch (e: Exception) {
             // Best-effort cleanup so interrupted uploads never leave broken backups in Drive.
             // Any file whose deletion fails stays in pending_remote_uploads for cleanup on the next run.
@@ -593,6 +601,8 @@ class EncryptedBackupRepository(
                 profileIdFilter.isNullOrBlank() || summary.profileId == profileIdFilter
             }.sortedByDescending { it.createdAtMillis }
             Result.success(summaries)
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -621,6 +631,8 @@ class EncryptedBackupRepository(
             }
             deleteBackupByManifestId(token, summary.profileId, summary.backupId, summary.remoteManifestFileId)
             Result.success(Unit)
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             Result.failure(e)
         } finally {
@@ -652,8 +664,8 @@ class EncryptedBackupRepository(
             return@withContext Result.failure(IllegalStateException("A backup or restore is already in progress."))
         }
 
-        val stageDir = File(restoreStageRootDir, "${summary.backupId}_${System.nanoTime()}")
-        val rollbackDir = File(restoreStageRootDir, "rollback_${summary.backupId}_${System.nanoTime()}")
+        var stageDir: File? = null
+        var rollbackDir: File? = null
         var recoveredDek: ByteArray? = null
         var targetProfileDir: File? = null
         var movedOldToRollback = false
@@ -662,6 +674,13 @@ class EncryptedBackupRepository(
             if (summary.status != BackupStatus.VERIFIED) {
                 throw VaultCryptoException("Only verified backups can be restored.")
             }
+            val safeBackupId = sanitizePathSegment(summary.backupId)
+            if (safeBackupId.isBlank() || safeBackupId != summary.backupId) {
+                throw VaultCryptoException("Invalid backup identifier.")
+            }
+            val nonce = System.nanoTime()
+            stageDir = resolveConfinedChild(restoreStageRootDir, "${safeBackupId}_$nonce")
+            rollbackDir = resolveConfinedChild(restoreStageRootDir, "rollback_${safeBackupId}_$nonce")
             val token = requireAccessToken()
 
             onProgress(BackupProgressState(isRunning = true, stage = BackupStage.DOWNLOADING_MANIFEST))
@@ -670,6 +689,9 @@ class EncryptedBackupRepository(
             BackupCrypto.assertNoForbiddenFields(manifestJson)
 
             val header = parseManifestHeader(manifestJson, summary.remoteManifestFileId)
+            if (header.profileId != summary.profileId || header.backupId != summary.backupId) {
+                throw VaultCryptoException("Backup manifest identity does not match the selected backup.")
+            }
             if (header.status != BackupStatus.VERIFIED ||
                 header.verifiedAtMillis <= 0L ||
                 header.verifiedBlobCount != header.objectCount
@@ -720,6 +742,20 @@ class EncryptedBackupRepository(
             ) {
                 throw VaultCryptoException("Backup manifest counts do not match header metadata.")
             }
+            if (header.expectedBlobs.isNotEmpty()) {
+                val expectedById = header.expectedBlobs.associateBy { it.remoteFileId }
+                val actualById = sensitive.objects.associateBy { it.remoteFileId }
+                val matches = expectedById.size == header.expectedBlobs.size &&
+                    actualById.size == sensitive.objects.size &&
+                    expectedById.size == actualById.size &&
+                    expectedById.all { (id, expected) ->
+                        val actual = actualById[id]
+                        actual != null && actual.sizeBytes == expected.sizeBytes
+                    }
+                if (!matches) {
+                    throw VaultCryptoException("Backup manifest blob list does not match verified header metadata.")
+                }
+            }
 
             val existingProfile = profileDao.getProfileById(header.profileId)
             if (existingProfile != null && !allowOverwriteExisting) {
@@ -728,7 +764,8 @@ class EncryptedBackupRepository(
                 )
             }
 
-            if (!stageDir.exists() && !stageDir.mkdirs()) {
+            val activeStageDir = stageDir
+            if (!activeStageDir.exists() && !activeStageDir.mkdirs()) {
                 throw IOException("Unable to create temporary restore staging directory.")
             }
 
@@ -749,10 +786,14 @@ class EncryptedBackupRepository(
             val stagedFilesByDocId = mutableMapOf<String, Pair<String, File>>()
             for ((index, ref) in sensitive.objects.withIndex()) {
                 val safeFileName = File(ref.encryptedFileName).name
-                if (safeFileName != ref.encryptedFileName || safeFileName.isBlank()) {
+                if (safeFileName != ref.encryptedFileName ||
+                    safeFileName.isBlank() ||
+                    safeFileName == "." ||
+                    safeFileName == ".."
+                ) {
                     throw VaultCryptoException("Invalid encrypted filename in backup manifest.")
                 }
-                val stagedFile = File(stageDir, safeFileName)
+                val stagedFile = resolveConfinedChild(activeStageDir, safeFileName)
                 val baseBytes = downloadedSoFar
                 val actualSize = driveClient.downloadFile(
                     accessToken = token,
@@ -873,9 +914,12 @@ class EncryptedBackupRepository(
             val destProfileDir = profileStorageDir(header.profileId)
             targetProfileDir = destProfileDir
             if (destProfileDir.exists()) {
-                rollbackDir.parentFile?.mkdirs()
-                if (!destProfileDir.renameTo(rollbackDir)) {
-                    destProfileDir.copyRecursively(rollbackDir, overwrite = true)
+                val activeRollbackDir = checkNotNull(rollbackDir) {
+                    "Restore rollback directory was not initialized."
+                }
+                activeRollbackDir.parentFile?.mkdirs()
+                if (!destProfileDir.renameTo(activeRollbackDir)) {
+                    destProfileDir.copyRecursively(activeRollbackDir, overwrite = true)
                     destProfileDir.deleteRecursively()
                 }
                 movedOldToRollback = true
@@ -885,7 +929,7 @@ class EncryptedBackupRepository(
                 throw IOException("Unable to create local vault directory during restore.")
             }
             stagedFilesByDocId.values.forEach { (fileName, stagedFile) ->
-                val destFile = File(destProfileDir, fileName)
+                val destFile = resolveConfinedChild(destProfileDir, fileName)
                 if (!stagedFile.renameTo(destFile)) {
                     stagedFile.copyTo(destFile, overwrite = true)
                 }
@@ -975,14 +1019,30 @@ class EncryptedBackupRepository(
                     totalBytes = totalBytes
                 )
             )
+        } catch (ce: CancellationException) {
+            val rollbackTarget = targetProfileDir
+            val activeRollbackDir = rollbackDir
+            if (movedOldToRollback && rollbackTarget != null && activeRollbackDir != null) {
+                withContext(NonCancellable) {
+                    runCatching { rollbackTarget.deleteRecursively() }
+                    runCatching {
+                        if (activeRollbackDir.exists() && !activeRollbackDir.renameTo(rollbackTarget)) {
+                            activeRollbackDir.copyRecursively(rollbackTarget, overwrite = true)
+                        }
+                    }
+                }
+            }
+            onProgress(BackupProgressState(isRunning = false, stage = BackupStage.IDLE))
+            throw ce
         } catch (e: Exception) {
             // Roll back file directory if the DB transaction failed after swapping files.
             val rollbackTarget = targetProfileDir
-            if (movedOldToRollback && rollbackTarget != null) {
+            val activeRollbackDir = rollbackDir
+            if (movedOldToRollback && rollbackTarget != null && activeRollbackDir != null) {
                 runCatching { rollbackTarget.deleteRecursively() }
                 runCatching {
-                    if (rollbackDir.exists() && !rollbackDir.renameTo(rollbackTarget)) {
-                        rollbackDir.copyRecursively(rollbackTarget, overwrite = true)
+                    if (activeRollbackDir.exists() && !activeRollbackDir.renameTo(rollbackTarget)) {
+                        activeRollbackDir.copyRecursively(rollbackTarget, overwrite = true)
                     }
                 }
             }
@@ -991,8 +1051,12 @@ class EncryptedBackupRepository(
         } finally {
             recoveredDek?.fill(0)
             newSecretChars.fill('\u0000')
-            runCatching { stageDir.deleteRecursively() }
-            runCatching { rollbackDir.deleteRecursively() }
+            stageDir?.takeIf { isStrictlyInside(restoreStageRootDir, it) }?.let { dir ->
+                runCatching { dir.deleteRecursively() }
+            }
+            rollbackDir?.takeIf { isStrictlyInside(restoreStageRootDir, it) }?.let { dir ->
+                runCatching { dir.deleteRecursively() }
+            }
             operationMutex.unlock()
         }
     }
@@ -1152,10 +1216,15 @@ class EncryptedBackupRepository(
         dekBytes: ByteArray
     ): String {
         return try {
+            if (secretChars.isEmpty()) {
+                throw IllegalArgumentException("PIN or password must not be empty.")
+            }
+            if (dekBytes.size != 32) {
+                throw VaultCryptoException("Invalid DEK length.")
+            }
             val hw = pinHardwareKeyCipher
             if (hw != null) {
                 try {
-                    hw.deleteKey(profileId)
                     return ProfileKeyEnvelopes.wrapDekWithSecretAndHardware(
                         profileId = profileId,
                         secretChars = secretChars,
@@ -1163,6 +1232,20 @@ class EncryptedBackupRepository(
                         pinHardwareKeyCipher = hw,
                         iterations = kdfIterations
                     )
+                } catch (_: PinHardwareKeyInvalidatedException) {
+                    // Only recreate the device-bound key if the existing key is actually invalidated.
+                    hw.deleteKey(profileId)
+                    try {
+                        return ProfileKeyEnvelopes.wrapDekWithSecretAndHardware(
+                            profileId = profileId,
+                            secretChars = secretChars,
+                            dekBytes = dekBytes,
+                            pinHardwareKeyCipher = hw,
+                            iterations = kdfIterations
+                        )
+                    } catch (_: PinHardwareUnavailableException) {
+                        // Honest fallback when device Keystore is unavailable
+                    }
                 } catch (_: PinHardwareUnavailableException) {
                     // Honest fallback when device Keystore is unavailable
                 }
@@ -1182,8 +1265,34 @@ class EncryptedBackupRepository(
         authProvider.getValidAccessTokenOrNull() ?: throw DriveUnauthorizedException()
 
     private fun profileStorageDir(profileId: String): File {
-        val safeFolder = profileId.replace(Regex("[^A-Za-z0-9_-]"), "_")
-        return File(vaultRootDir, safeFolder)
+        val safeFolder = sanitizePathSegment(profileId)
+        return resolveConfinedChild(vaultRootDir, safeFolder)
+    }
+
+    private fun sanitizePathSegment(raw: String): String =
+        raw.replace(Regex("[^A-Za-z0-9_-]"), "_")
+
+    private fun resolveConfinedChild(parentDir: File, childName: String): File {
+        if (childName.isBlank() ||
+            childName == "." ||
+            childName == ".." ||
+            childName.contains('/') ||
+            childName.contains('\\') ||
+            childName.contains('\u0000')
+        ) {
+            throw VaultCryptoException("Invalid storage path segment.")
+        }
+        val candidate = File(parentDir, childName)
+        if (!isStrictlyInside(parentDir, candidate)) {
+            throw VaultCryptoException("Storage path escapes allowed directory.")
+        }
+        return candidate
+    }
+
+    private fun isStrictlyInside(parentDir: File, candidate: File): Boolean {
+        val parentCanonical = parentDir.canonicalPath
+        val prefix = if (parentCanonical.endsWith(File.separator)) parentCanonical else parentCanonical + File.separator
+        return candidate.canonicalPath.startsWith(prefix)
     }
 
     private fun serializeManifestHeader(header: BackupManifestHeader): String = JSONObject().apply {
