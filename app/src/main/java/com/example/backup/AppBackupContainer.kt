@@ -44,8 +44,9 @@ class AppBackupContainer private constructor(appContext: Context) {
         keyManager = keyManager,
         vaultRootDir = File(applicationContext.filesDir, EncryptedDocumentRepository.ENCRYPTED_VAULT_DIR),
         viewerCacheDir = File(applicationContext.cacheDir, EncryptedDocumentRepository.VIEWER_CACHE_DIR),
+        database = database,
         onDeleteHardwarePinKey = { id -> pinHardwareKeyCipher.deleteKey(id) },
-        onCancelProfileBackups = { id -> scheduler.cancelAllForProfile(id) }
+        onCancelProfileBackups = { id -> scheduler.cancelAllForProfileAndVerify(id) }
     )
 
     val credentialRepository = EncryptedCredentialRepository(

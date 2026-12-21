@@ -135,6 +135,7 @@ class Milestone9AccountProfileTest {
             },
             onCancelProfileBackups = { id ->
                 cancelledBackupProfiles += id
+                com.example.backup.BackupCancellationResult(cancelled = true)
             },
             fileDeleter = { target ->
                 if (blockFileDelete.get()) false else target.delete()
@@ -451,30 +452,27 @@ class Milestone9AccountProfileTest {
         assertTrue(deletedHwKeyProfiles.contains(regB.profileId))
     }
 
-    // 8. Partial failure honesty when encrypted files fail to delete
+    // 8. Partial failure honesty when post-commit staged-file cleanup fails
     @Test
-    fun test08_profileDeletionPartialFailure_preservesDatabaseRowAndKeys() = runBlocking {
+    fun test08_profileDeletionPartialFailure_reportsOrphanedEncryptedFilesHonestly() = runBlocking {
         val reg = authRepo.registerProfile(sampleDetails("Safe", "Vault"), "565656".toCharArray()).getOrThrow()
-        val doc = saveSampleDoc(reg.profileId, "Important", "KEEP_IF_FILE_DELETE_FAILS")
-        val cred = saveSampleCred(reg.profileId, "Savings", "123400009999")
+        saveSampleDoc(reg.profileId, "Important", "KEEP_REPORTING_ORPHAN")
+        saveSampleCred(reg.profileId, "Savings", "123400009999")
 
         blockFileDelete.set(true)
         val result = docRepo.deleteProfileWithReport(reg.profileId)
-        assertTrue("Expected honest PartialFailure when file delete fails", result is ProfileDeletionResult.PartialFailure)
-        assertNotNull("Profile row must stay intact so vault stays recoverable", db.profileDao().getProfileById(reg.profileId))
-        assertNotNull(db.documentDao().getDocumentForProfile(reg.profileId, doc.id))
-        assertNotNull(db.credentialDao().getCredentialForProfile(reg.profileId, cred.id))
-        assertFalse("Hardware PIN key must NOT be deleted after file-deletion failure", deletedHwKeyProfiles.contains(reg.profileId))
+        assertTrue("Expected honest PartialFailure when post-commit file cleanup fails", result is ProfileDeletionResult.PartialFailure)
+        val partial = result as ProfileDeletionResult.PartialFailure
+        assertTrue("Must flag orphaned encrypted files honestly", partial.orphanedEncryptedFilesRemain)
+        assertTrue(partial.message.contains("orphaned", ignoreCase = true))
+        assertNull("Room transaction already committed profile deletion", db.profileDao().getProfileById(reg.profileId))
+        assertTrue("Staged orphan directory must be discoverable for retry", docRepo.listOrphanedStagedDirectories().isNotEmpty())
+        assertTrue("Hardware PIN key cleanup still executes after DB commit", deletedHwKeyProfiles.contains(reg.profileId))
 
-        // Profile remains fully unlockable and readable after failed deletion attempt.
-        assertTrue(authRepo.unlockWithSecret(reg.profileId, "565656".toCharArray()) is LocalUnlockResult.Unlocked)
-        assertEquals("Important", docRepo.getDecryptedDocument(reg.profileId, doc.id).getOrThrow().name)
-
-        // Once file deletion succeeds, cleanup completes cleanly.
+        // Cleanup orphaned staged directory manually once deletion succeeds again.
         blockFileDelete.set(false)
-        val retry = docRepo.deleteProfileWithReport(reg.profileId)
-        assertTrue(retry is ProfileDeletionResult.Success)
-        assertNull(db.profileDao().getProfileById(reg.profileId))
+        docRepo.listOrphanedStagedDirectories().forEach { it.deleteRecursively() }
+        assertTrue(docRepo.listOrphanedStagedDirectories().isEmpty())
     }
 
     // 9. Account sign-out never deletes or corrupts local vaults

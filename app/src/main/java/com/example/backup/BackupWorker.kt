@@ -12,12 +12,21 @@ import androidx.work.OneTimeWorkRequest
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequest
 import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.WorkerFactory
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.example.security.ProfileKeyManager
+import com.google.common.util.concurrent.ListenableFuture
+import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 
 /**
  * Custom [WorkerFactory] reconstructing all dependencies deterministically from
@@ -67,6 +76,12 @@ data class BackupWorkerDependencies(
  * jobs. Work input data contains strictly non-sensitive keys (`profileId`, `trigger`) — NEVER
  * tokens, keys, emails, or secrets.
  */
+data class BackupCancellationResult(
+    val cancelled: Boolean,
+    val remainingWorkNames: List<String> = emptyList(),
+    val errorMessage: String? = null
+)
+
 class BackupScheduler(
     private val context: Context,
     private val stateRepository: BackupStateRepository? = null
@@ -115,9 +130,72 @@ class BackupScheduler(
     }
 
     fun cancelAllForProfile(profileId: String) {
+        if (profileId.isBlank()) return
         workManager.cancelUniqueWork(periodicWorkName(profileId))
         workManager.cancelUniqueWork(resumeWorkName(profileId))
     }
+
+    /**
+     * Cancels all profile-specific unique periodic and one-time resume work, awaits WorkManager
+     * cancellation operations, and verifies no work for this profile remains ENQUEUED, RUNNING,
+     * or BLOCKED. Never touches any other profile's work.
+     */
+    suspend fun cancelAllForProfileAndVerify(profileId: String): BackupCancellationResult =
+        withContext(Dispatchers.IO) {
+            if (profileId.isBlank()) {
+                return@withContext BackupCancellationResult(cancelled = true)
+            }
+            val workNames = listOf(periodicWorkName(profileId), resumeWorkName(profileId))
+            try {
+                for (name in workNames) {
+                    workManager.cancelUniqueWork(name).result.awaitResult()
+                }
+                val remainingActive = mutableListOf<String>()
+                for (name in workNames) {
+                    val infos = workManager.getWorkInfosForUniqueWork(name).awaitResult()
+                    val stillActive = infos.any { info ->
+                        info.state == WorkInfo.State.ENQUEUED ||
+                            info.state == WorkInfo.State.RUNNING ||
+                            info.state == WorkInfo.State.BLOCKED
+                    }
+                    if (stillActive) {
+                        remainingActive += name
+                    }
+                }
+                if (remainingActive.isNotEmpty()) {
+                    BackupCancellationResult(
+                        cancelled = false,
+                        remainingWorkNames = remainingActive,
+                        errorMessage = "Profile backup work is still active or enqueued: ${remainingActive.joinToString(", ")}."
+                    )
+                } else {
+                    BackupCancellationResult(cancelled = true)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                BackupCancellationResult(
+                    cancelled = false,
+                    errorMessage = e.message ?: "Failed to cancel and verify scheduled backup work."
+                )
+            }
+        }
+
+    private suspend fun <T> ListenableFuture<T>.awaitResult(): T =
+        suspendCancellableCoroutine { cont ->
+            val directExecutor = Executor { command -> command.run() }
+            addListener(
+                {
+                    try {
+                        cont.resume(get())
+                    } catch (e: Exception) {
+                        cont.resumeWithException(e.cause ?: e)
+                    }
+                },
+                directExecutor
+            )
+            cont.invokeOnCancellation { cancel(false) }
+        }
 
     companion object {
         const val KEY_PROFILE_ID = "profile_id"

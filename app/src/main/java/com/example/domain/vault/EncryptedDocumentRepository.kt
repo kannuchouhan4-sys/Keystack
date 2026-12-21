@@ -5,6 +5,8 @@ import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Base64
+import androidx.room.withTransaction
+import com.example.backup.BackupCancellationResult
 import com.example.data.local.DocumentDao
 import com.example.data.local.EncryptedDocumentEntity
 import com.example.data.local.KeyStackDatabase
@@ -18,7 +20,9 @@ import java.io.File
 import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -51,7 +55,8 @@ sealed interface ProfileDeletionResult {
         val profileId: String,
         val completedSteps: List<String>,
         val failedSteps: List<String>,
-        val message: String
+        val message: String,
+        val orphanedEncryptedFilesRemain: Boolean = false
     ) : ProfileDeletionResult
     data class Failure(val message: String) : ProfileDeletionResult
 }
@@ -128,9 +133,20 @@ class EncryptedDocumentRepository(
     private val keyManager: ProfileKeyManager,
     private val vaultRootDir: File,
     private val viewerCacheDir: File,
+    private val database: KeyStackDatabase? = null,
     private val onDeleteHardwarePinKey: (String) -> Unit = {},
-    private val onCancelProfileBackups: (String) -> Unit = {},
-    private val fileDeleter: (File) -> Boolean = { file -> file.delete() }
+    private val onCancelProfileBackups: suspend (String) -> BackupCancellationResult = {
+        BackupCancellationResult(cancelled = true)
+    },
+    private val fileDeleter: (File) -> Boolean = { file -> file.delete() },
+    private val fileRenamer: (File, File) -> Boolean = { src, dst -> src.renameTo(dst) },
+    private val transactionRunner: suspend (suspend () -> Unit) -> Unit = { block ->
+        if (database != null) {
+            database.withTransaction { block() }
+        } else {
+            block()
+        }
+    }
 ) : DocumentRepository {
 
     private val _activeProfileId = MutableStateFlow(ProfileKeyManager.DEFAULT_PROFILE_ID)
@@ -228,13 +244,23 @@ class EncryptedDocumentRepository(
         }
 
     /**
-     * Deletes a single profile's local encrypted files, scheduled backup jobs, Room rows
-     * (cascading documents, credentials, backup_state, and pending_remote_uploads), and
-     * Keystore keys.
+     * Deletes a single profile via a recoverable two-phase sequence:
+     * 1. Verify profile exists.
+     * 2. Lock profile and clear sensitive in-memory state.
+     * 3. Cancel and confirm cancellation of all profile-specific backup work (prerequisite).
+     * 4. Move the profile's encrypted directory to a same-filesystem staging folder.
+     * 5. Delete profile and cascading child rows (`documents`, `credentials`, `backup_state`,
+     *    `pending_remote_uploads`) inside a Room transaction.
+     * 6. If the Room transaction fails, restore the staged directory to its original location
+     *    and preserve the profile row and all keys.
+     * 7. Only after the Room transaction commits, permanently delete staged encrypted files and
+     *    remove profile-specific biometric and hardware PIN keys.
      *
      * HONEST FAILURE SEMANTICS:
-     * - If encrypted files on disk fail to delete, the Room profile record and keys are NOT
-     *   removed so the profile stays intact and recoverable; returns [ProfileDeletionResult.PartialFailure].
+     * - Backup cancellation failure halts deletion before touching any files or DB rows.
+     * - Staging failure preserves the original profile directory, DB row, and keys.
+     * - Post-commit file cleanup failure explicitly sets `orphanedEncryptedFilesRemain = true`
+     *   and never falsely claims the profile is recoverable.
      * - Does NOT claim secure physical erasure from flash storage.
      * - Never touches another profile or the user's Supabase account.
      */
@@ -243,71 +269,128 @@ class EncryptedDocumentRepository(
             val completedSteps = mutableListOf<String>()
             val failedSteps = mutableListOf<String>()
 
+            // 1. Verify profile exists.
             val existing = profileDao.getProfileById(profileId)
                 ?: return@withContext ProfileDeletionResult.Failure("Profile not found.")
 
+            // 2. Lock profile and clear in-memory sensitive state.
             keyManager.lockProfile(existing.profileId)
             _recentActivity.value = emptyList()
             completedSteps += "Locked profile and cleared in-memory keys"
 
-            try {
+            // 3. Prerequisite: cancel and verify cancellation of all profile-specific backup work.
+            val cancellationResult = try {
                 onCancelProfileBackups(existing.profileId)
-                completedSteps += "Cancelled scheduled background backups"
-            } catch (_: Exception) {
-                failedSteps += "Could not cancel scheduled background backups"
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                BackupCancellationResult(
+                    cancelled = false,
+                    errorMessage = e.message ?: "Failed to cancel scheduled background backups."
+                )
+            }
+            if (!cancellationResult.cancelled) {
+                val reason = cancellationResult.errorMessage
+                    ?: if (cancellationResult.remainingWorkNames.isNotEmpty()) {
+                        "Active backup work remains: ${cancellationResult.remainingWorkNames.joinToString(", ")}"
+                    } else {
+                        "Backup cancellation could not be confirmed."
+                    }
+                return@withContext ProfileDeletionResult.Failure(
+                    "Profile deletion stopped before removing any data because scheduled backup cancellation could not be confirmed. $reason"
+                )
+            }
+            completedSteps += "Cancelled and verified scheduled background backups"
+
+            // 4. Move encrypted profile directory to a same-filesystem staging folder.
+            val profileDir = profileStorageDir(existing.profileId)
+            val safeFolder = sanitizeProfileFolder(existing.profileId)
+            var stagedDir: File? = null
+            if (profileDir.exists()) {
+                val candidateStage = File(vaultRootDir, "$STAGED_PROFILE_PREFIX${safeFolder}_${UUID.randomUUID()}")
+                val parentOk = vaultRootDir.exists() || vaultRootDir.mkdirs()
+                val staged = parentOk && runCatching { fileRenamer(profileDir, candidateStage) }.getOrDefault(false)
+                if (!staged || profileDir.exists() || !candidateStage.exists()) {
+                    return@withContext ProfileDeletionResult.PartialFailure(
+                        profileId = existing.profileId,
+                        completedSteps = completedSteps,
+                        failedSteps = listOf("Could not stage encrypted profile directory for deletion"),
+                        message = "Deletion stopped before database removal because encrypted profile files could not be staged. Your profile record, keys, and original files remain intact.",
+                        orphanedEncryptedFilesRemain = false
+                    )
+                }
+                stagedDir = candidateStage
+                completedSteps += "Staged encrypted profile directory for recoverable deletion"
             }
 
-            // Delete encrypted files BEFORE removing DB row/keys so partial failures remain recoverable.
-            val docs = documentDao.getDocumentsForProfile(existing.profileId)
-            val profileDir = profileStorageDir(existing.profileId)
-            var fileDeletionFailed = false
-
-            docs.forEach { doc ->
-                val targetFile = File(profileDir, doc.encryptedFileName)
-                if (targetFile.exists()) {
-                    val deleted = runCatching { fileDeleter(targetFile) }.getOrDefault(false)
-                    if (!deleted && targetFile.exists()) {
-                        fileDeletionFailed = true
+            // 5. Delete profile and cascading records inside a Room transaction.
+            try {
+                transactionRunner {
+                    profileDao.deleteProfileById(existing.profileId)
+                }
+                completedSteps += "Removed profile, documents, credentials, and backup records in database transaction"
+            } catch (ce: CancellationException) {
+                withContext(NonCancellable) {
+                    restoreStagedDirectoryIfNeeded(stagedDir, profileDir)
+                }
+                throw ce
+            } catch (e: Exception) {
+                // 6. Roll back staged directory when Room transaction fails.
+                if (stagedDir != null && stagedDir.exists()) {
+                    val restored = runCatching { fileRenamer(stagedDir, profileDir) }.getOrDefault(false) &&
+                        !stagedDir.exists() &&
+                        profileDir.exists()
+                    if (restored) {
+                        return@withContext ProfileDeletionResult.PartialFailure(
+                            profileId = existing.profileId,
+                            completedSteps = completedSteps,
+                            failedSteps = listOf("Database deletion transaction failed; staged encrypted files were restored"),
+                            message = "Database deletion failed (${e.message ?: "transaction error"}), so staged encrypted files were restored to their original location. Your profile record and keys remain intact.",
+                            orphanedEncryptedFilesRemain = false
+                        )
+                    } else {
+                        return@withContext ProfileDeletionResult.PartialFailure(
+                            profileId = existing.profileId,
+                            completedSteps = completedSteps,
+                            failedSteps = listOf(
+                                "Database deletion transaction failed",
+                                "Staged encrypted files could not be restored (${stagedDir.name})"
+                            ),
+                            message = "Database deletion failed and staged encrypted files could not be restored to their original location (${stagedDir.name}). Do not assume the profile is recoverable until staged files are restored.",
+                            orphanedEncryptedFilesRemain = true
+                        )
                     }
                 }
+                return@withContext ProfileDeletionResult.PartialFailure(
+                    profileId = existing.profileId,
+                    completedSteps = completedSteps,
+                    failedSteps = listOf("Database deletion transaction failed"),
+                    message = "Database deletion failed (${e.message ?: "transaction error"}). Your profile record and keys remain intact.",
+                    orphanedEncryptedFilesRemain = false
+                )
             }
 
-            if (profileDir.exists()) {
-                val children = profileDir.walkBottomUp().toList()
-                for (entry in children) {
+            // 7. Post-commit: permanently remove staged encrypted files.
+            var orphanedFilesRemain = false
+            if (stagedDir != null && stagedDir.exists()) {
+                val entries = stagedDir.walkBottomUp().toList()
+                for (entry in entries) {
                     if (entry.exists()) {
                         val deleted = runCatching { fileDeleter(entry) }.getOrDefault(false)
                         if (!deleted && entry.exists()) {
-                            fileDeletionFailed = true
+                            orphanedFilesRemain = true
                         }
                     }
                 }
+                if (orphanedFilesRemain || stagedDir.exists()) {
+                    orphanedFilesRemain = true
+                    failedSteps += "Orphaned staged encrypted files could not be deleted (${stagedDir.name})"
+                } else {
+                    completedSteps += "Deleted staged encrypted profile files (physical flash erasure not guaranteed)"
+                }
             }
 
-            if (fileDeletionFailed) {
-                failedSteps += "Some encrypted local files could not be deleted"
-                return@withContext ProfileDeletionResult.PartialFailure(
-                    profileId = existing.profileId,
-                    completedSteps = completedSteps,
-                    failedSteps = failedSteps,
-                    message = "Deletion stopped because some encrypted files could not be removed. Your profile record and keys were preserved so the vault remains recoverable."
-                )
-            }
-            completedSteps += "Removed local encrypted document files"
-
-            try {
-                profileDao.deleteProfileById(existing.profileId)
-                completedSteps += "Removed profile, documents, credentials, and backup records from database"
-            } catch (_: Exception) {
-                failedSteps += "Could not remove profile records from database"
-                return@withContext ProfileDeletionResult.PartialFailure(
-                    profileId = existing.profileId,
-                    completedSteps = completedSteps,
-                    failedSteps = failedSteps,
-                    message = "Encrypted files were removed, but database records could not be deleted. Please retry deletion."
-                )
-            }
-
+            // 8. Remove profile-specific biometric and hardware PIN keys AFTER DB deletion succeeds.
             try {
                 com.example.security.BiometricKeyHelper.deleteBiometricKey(existing.profileId)
                 completedSteps += "Removed profile biometric key"
@@ -328,16 +411,28 @@ class EncryptedDocumentRepository(
             }
 
             if (failedSteps.isNotEmpty()) {
+                val message = if (orphanedFilesRemain) {
+                    "Profile records were deleted from the database, but orphaned encrypted files remain on disk (${stagedDir?.name.orEmpty()}). ${failedSteps.joinToString("; ")}. Physical flash-storage erasure is not guaranteed."
+                } else {
+                    "Profile records were deleted, but some post-commit cleanup steps failed: ${failedSteps.joinToString("; ")}."
+                }
                 ProfileDeletionResult.PartialFailure(
                     profileId = existing.profileId,
                     completedSteps = completedSteps,
                     failedSteps = failedSteps,
-                    message = "Profile data was deleted, but some cleanup steps failed: ${failedSteps.joinToString("; ")}."
+                    message = message,
+                    orphanedEncryptedFilesRemain = orphanedFilesRemain
                 )
             } else {
                 ProfileDeletionResult.Success(existing.profileId)
             }
         }
+
+    private fun restoreStagedDirectoryIfNeeded(stagedDir: File?, originalDir: File) {
+        if (stagedDir != null && stagedDir.exists() && !originalDir.exists()) {
+            runCatching { fileRenamer(stagedDir, originalDir) }
+        }
+    }
 
     override suspend fun importAndSaveDocument(
         profileId: String,
@@ -602,23 +697,94 @@ class EncryptedDocumentRepository(
             }
         }
 
+    /**
+     * Recoverable two-phase encrypted document deletion:
+     * 1. Verify record ownership under [profileId].
+     * 2. Move the encrypted file to a temporary tombstone name in the same profile directory.
+     * 3. Delete the Room row inside a transaction.
+     * 4. If the Room deletion fails, restore the tombstone back to its original filename.
+     * 5. Only after Room deletion commits, delete the tombstone file.
+     *
+     * Never deletes the Room row while the original encrypted file remains at its active path,
+     * never logs a false deletion activity entry, and reports post-commit cleanup failures honestly.
+     */
     override suspend fun deleteDocument(profileId: String, documentId: String): Result<Unit> =
         withContext(Dispatchers.IO) {
             try {
                 val entity = documentDao.getDocumentForProfile(profileId, documentId)
                     ?: return@withContext Result.failure(NoSuchElementException("Document not found in this profile."))
                 val label = runCatching { decryptEntityOrThrow(entity).name }.getOrNull() ?: "Document"
-                runCatching { File(profileStorageDir(profileId), entity.encryptedFileName).delete() }
-                documentDao.deleteDocumentForProfile(profileId, documentId)
+                val profileDir = profileStorageDir(profileId)
+                val originalFile = File(profileDir, entity.encryptedFileName)
+                val fileExisted = originalFile.exists()
+                var tombstoneFile: File? = null
+
+                // Phase 1: move encrypted file to a same-directory tombstone.
+                if (fileExisted) {
+                    val candidate = File(profileDir, ".${entity.encryptedFileName}.${UUID.randomUUID()}$TOMBSTONE_SUFFIX")
+                    val moved = runCatching { fileRenamer(originalFile, candidate) }.getOrDefault(false)
+                    if (!moved || originalFile.exists() || !candidate.exists()) {
+                        return@withContext Result.failure(
+                            IOException("Could not remove encrypted document file from active storage. The database record was preserved so you can retry safely.")
+                        )
+                    }
+                    tombstoneFile = candidate
+                }
+
+                // Phase 2: delete the Room record inside a transaction; restore tombstone on failure.
+                try {
+                    transactionRunner {
+                        documentDao.deleteDocumentForProfile(profileId, documentId)
+                    }
+                } catch (ce: CancellationException) {
+                    withContext(NonCancellable) {
+                        if (tombstoneFile != null && tombstoneFile.exists() && !originalFile.exists()) {
+                            runCatching { fileRenamer(tombstoneFile, originalFile) }
+                        }
+                    }
+                    throw ce
+                } catch (e: Exception) {
+                    if (tombstoneFile != null && tombstoneFile.exists()) {
+                        val restored = runCatching { fileRenamer(tombstoneFile, originalFile) }.getOrDefault(false) &&
+                            !tombstoneFile.exists() &&
+                            originalFile.exists()
+                        val detail = if (restored) {
+                            "Database deletion failed; the original encrypted document file was restored."
+                        } else {
+                            "Database deletion failed and the staged encrypted file could not be restored (${tombstoneFile.name})."
+                        }
+                        return@withContext Result.failure(IOException(detail, e))
+                    }
+                    return@withContext Result.failure(IOException("Database deletion failed; the document record remains intact.", e))
+                }
+
+                // Phase 3: remove the tombstone only after Room deletion committed.
+                if (tombstoneFile != null && tombstoneFile.exists()) {
+                    val deleted = runCatching { fileDeleter(tombstoneFile) }.getOrDefault(false)
+                    if (!deleted && tombstoneFile.exists()) {
+                        return@withContext Result.failure(
+                            IOException(
+                                "Document record was removed, but orphaned encrypted file cleanup failed (${tombstoneFile.name}). Retry cleanup when storage is available."
+                            )
+                        )
+                    }
+                }
+
                 _recentActivity.update { list ->
                     listOf(
                         VaultActivityEntry(
                             title = "Deleted $label",
-                            subtitle = "Removed encrypted file and database entry"
+                            subtitle = if (fileExisted) {
+                                "Removed encrypted file and database entry"
+                            } else {
+                                "Removed database entry (encrypted file was already missing on disk)"
+                            }
                         )
                     ) + list
                 }
                 Result.success(Unit)
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 Result.failure(e)
             }
@@ -633,10 +799,19 @@ class EncryptedDocumentRepository(
     override fun cleanupOrphanedTempFiles() {
         runCatching {
             vaultRootDir.walkTopDown()
-                .filter { it.isFile && it.name.endsWith(".tmp") }
+                .filter { it.isFile && it.name.endsWith(".tmp") && !it.name.endsWith(TOMBSTONE_SUFFIX) }
                 .forEach { runCatching { it.delete() } }
         }
     }
+
+    /**
+     * Lists staged deletion directories left behind by interrupted/failed post-commit cleanup
+     * so callers can inspect or retry orphaned cleanup explicitly.
+     */
+    fun listOrphanedStagedDirectories(): List<File> =
+        vaultRootDir.listFiles()
+            ?.filter { it.isDirectory && it.name.startsWith(STAGED_PROFILE_PREFIX) }
+            .orEmpty()
 
     private suspend fun decryptEntitySafely(entity: EncryptedDocumentEntity): VaultDocument {
         return try {
@@ -725,14 +900,17 @@ class EncryptedDocumentRepository(
         return root.toString()
     }
 
-    private fun profileStorageDir(profileId: String): File {
-        val safeFolder = profileId.replace(Regex("[^A-Za-z0-9_-]"), "_")
-        return File(vaultRootDir, safeFolder)
-    }
+    private fun sanitizeProfileFolder(profileId: String): String =
+        profileId.replace(Regex("[^A-Za-z0-9_-]"), "_")
+
+    private fun profileStorageDir(profileId: String): File =
+        File(vaultRootDir, sanitizeProfileFolder(profileId))
 
     companion object {
         const val ENCRYPTED_VAULT_DIR = "encrypted_vault"
         const val VIEWER_CACHE_DIR = "secure_viewer_cache"
+        const val STAGED_PROFILE_PREFIX = ".deleting_"
+        const val TOMBSTONE_SUFFIX = ".del.tmp"
 
         fun createDefault(
             context: Context,
@@ -746,7 +924,8 @@ class EncryptedDocumentRepository(
                 documentDao = db.documentDao(),
                 keyManager = keyManager,
                 vaultRootDir = File(appContext.filesDir, ENCRYPTED_VAULT_DIR),
-                viewerCacheDir = File(appContext.cacheDir, VIEWER_CACHE_DIR)
+                viewerCacheDir = File(appContext.cacheDir, VIEWER_CACHE_DIR),
+                database = db
             )
         }
 

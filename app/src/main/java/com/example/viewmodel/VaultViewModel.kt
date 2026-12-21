@@ -1062,8 +1062,15 @@ class VaultViewModel(
     fun deleteDocument(documentId: String, onDeleted: () -> Unit = {}) {
         val profileId = activeProfileId.value
         viewModelScope.launch {
-            repository.deleteDocument(profileId, documentId)
-            onDeleted()
+            repository.deleteDocument(profileId, documentId).fold(
+                onSuccess = {
+                    _uiState.update { it.copy(profileError = null) }
+                    onDeleted()
+                },
+                onFailure = { err ->
+                    _uiState.update { it.copy(profileError = err.message ?: "Could not delete document.") }
+                }
+            )
         }
     }
 
