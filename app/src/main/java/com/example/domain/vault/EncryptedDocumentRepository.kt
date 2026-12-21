@@ -1481,6 +1481,22 @@ class EncryptedDocumentRepository(
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Exception) {
+            val detail = when (operation) {
+                "deletion" ->
+                    "Recovery journal deletion occurred, but parent directory synchronization failed; durability is uncertain and previous pending state was not cleared."
+                else ->
+                    "Recovery journal replacement occurred, but parent directory synchronization failed; durability is uncertain and in-memory pending state may differ from the visible journal file."
+            }
+            addInMemoryRecoveryWarning(
+                DeletionRecoveryEntry(
+                    kind = RECOVERY_KIND_JOURNAL,
+                    profileId = "",
+                    stagedName = DELETION_RECOVERY_JOURNAL_NAME,
+                    expectedOriginalName = DELETION_RECOVERY_JOURNAL_NAME,
+                    status = RECOVERY_STATUS_DURABILITY_UNCERTAIN,
+                    detail = detail
+                )
+            )
             throw IOException(
                 "Recovery journal $operation completed, but parent directory synchronization failed; durability is uncertain.",
                 e
@@ -1605,6 +1621,7 @@ class EncryptedDocumentRepository(
         const val RECOVERY_STATUS_RESTORE_FAILED = "RESTORE_FAILED"
         const val RECOVERY_STATUS_NEEDS_INSPECTION = "NEEDS_MANUAL_INSPECTION"
         const val RECOVERY_STATUS_ORPHANED_POST_COMMIT = "ORPHANED_POST_COMMIT"
+        const val RECOVERY_STATUS_DURABILITY_UNCERTAIN = "DURABILITY_UNCERTAIN"
 
         private val STAGED_PROFILE_REGEX = Regex(
             """^\.deleting_(.+)_([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"""
@@ -1649,18 +1666,23 @@ class EncryptedDocumentRepository(
             }
             val fd = try {
                 Os.open(directory.absolutePath, OsConstants.O_RDONLY, 0)
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: ErrnoException) {
                 throw IOException("Failed to open directory for durability sync: ${directory.name}", e)
             } catch (e: Exception) {
                 throw IOException("Directory durability sync unavailable for ${directory.name}: ${e.message ?: "error"}", e)
             }
             var syncError: Throwable? = null
+            var cancellationError: CancellationException? = null
             try {
                 val stat = Os.fstat(fd)
                 if (!OsConstants.S_ISDIR(stat.st_mode)) {
                     throw IOException("Opened descriptor is not a directory: ${directory.name}")
                 }
                 Os.fsync(fd)
+            } catch (ce: CancellationException) {
+                cancellationError = ce
             } catch (e: IOException) {
                 syncError = e
             } catch (e: ErrnoException) {
@@ -1671,12 +1693,19 @@ class EncryptedDocumentRepository(
                 try {
                     Os.close(fd)
                 } catch (closeErr: Exception) {
-                    if (syncError == null) {
+                    if (closeErr is CancellationException && cancellationError == null && syncError == null) {
+                        cancellationError = closeErr
+                    } else if (cancellationError != null) {
+                        cancellationError.addSuppressed(closeErr)
+                    } else if (syncError == null) {
                         syncError = IOException("Failed to close directory descriptor after sync: ${directory.name}", closeErr)
                     } else {
                         syncError.addSuppressed(closeErr)
                     }
                 }
+            }
+            if (cancellationError != null) {
+                throw cancellationError
             }
             if (syncError != null) {
                 throw syncError

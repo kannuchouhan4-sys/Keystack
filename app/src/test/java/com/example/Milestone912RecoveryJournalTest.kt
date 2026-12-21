@@ -66,6 +66,7 @@ class Milestone912RecoveryJournalTest {
     private val blockJournalMove = AtomicBoolean(false)
     private val blockJournalDelete = AtomicBoolean(false)
     private val failDirectorySync = AtomicBoolean(false)
+    private val cancelDirectorySync = AtomicBoolean(false)
     private val failRestoreRename = AtomicBoolean(false)
     private val cancelDuringTx = AtomicBoolean(false)
     private val journalMoveCalls = AtomicInteger(0)
@@ -83,6 +84,7 @@ class Milestone912RecoveryJournalTest {
         blockJournalMove.set(false)
         blockJournalDelete.set(false)
         failDirectorySync.set(false)
+        cancelDirectorySync.set(false)
         failRestoreRename.set(false)
         cancelDuringTx.set(false)
         journalMoveCalls.set(0)
@@ -140,6 +142,9 @@ class Milestone912RecoveryJournalTest {
         journalDirectorySyncer = { dir ->
             operationSequence += "dir_sync"
             syncedDirectories += dir
+            if (cancelDirectorySync.get()) {
+                throw CancellationException("Simulated cancellation during parent directory sync")
+            }
             if (failDirectorySync.get()) {
                 throw IOException("Simulated parent directory fsync failure")
             }
@@ -378,32 +383,101 @@ class Milestone912RecoveryJournalTest {
     @Test
     fun test10_directorySyncFailureAfterReplace_reportedHonestly() {
         val repo = buildRepo()
-        val item = entry(".deleting_sync_fail_${UUID.randomUUID()}")
+        val sensitiveProfileId = "prof_secret_99"
+        val item = entry(".deleting_sync_fail_${UUID.randomUUID()}", profileId = sensitiveProfileId)
         failDirectorySync.set(true)
 
         val result = repo.upsertRecoveryJournalEntry(item)
         assertTrue("Must NOT claim full durability when dir sync fails", result.isFailure)
-        val msg = result.exceptionOrNull()?.message.orEmpty()
-        assertTrue(msg.contains("durability is uncertain", ignoreCase = true))
+        val err = result.exceptionOrNull()
+        assertTrue("Failure must be reported as IOException", err is IOException)
+        assertTrue(err?.message.orEmpty().contains("durability is uncertain", ignoreCase = true))
         assertTrue("pendingRecoveryIssues must NOT advance when sync failed", repo.pendingRecoveryIssues.value.isEmpty())
+        assertTrue("Visible journal file must NOT be rolled back or deleted", journalFile().exists())
+
+        val warnings = repo.inMemoryRecoveryWarnings.value
+        assertEquals("Must expose an in-memory durability warning", 1, warnings.size)
+        val warning = warnings.single()
+        assertEquals(EncryptedDocumentRepository.RECOVERY_KIND_JOURNAL, warning.kind)
+        assertEquals(EncryptedDocumentRepository.RECOVERY_STATUS_DURABILITY_UNCERTAIN, warning.status)
+        assertEquals("Warning must not expose profileId", "", warning.profileId)
+        assertFalse("Warning detail must not leak profileId", warning.detail.contains(sensitiveProfileId))
+        assertTrue(warning.detail.contains("replacement occurred", ignoreCase = true))
+        assertTrue(warning.detail.contains("durability is uncertain", ignoreCase = true))
     }
 
     // 11. Directory sync failure after journal deletion is reported honestly
     @Test
     fun test11_directorySyncFailureAfterDeletion_reportedHonestly() {
         val repo = buildRepo()
-        val item = entry(".deleting_del_sync_fail_${UUID.randomUUID()}")
+        val sensitiveProfileId = "prof_del_secret_77"
+        val item = entry(".deleting_del_sync_fail_${UUID.randomUUID()}", profileId = sensitiveProfileId)
         assertTrue(repo.upsertRecoveryJournalEntry(item).isSuccess)
         assertTrue(journalFile().exists())
 
         failDirectorySync.set(true)
         val result = repo.removeRecoveryJournalEntry(item.stagedName)
         assertTrue("Journal deletion with failed dir sync must report failure", result.isFailure)
-        val msg = result.exceptionOrNull()?.message.orEmpty()
+        val err = result.exceptionOrNull()
+        assertTrue("Failure must be reported as IOException", err is IOException)
+        val msg = err?.message.orEmpty()
         assertTrue(msg.contains("deletion", ignoreCase = true))
         assertTrue(msg.contains("durability is uncertain", ignoreCase = true))
+        assertFalse("Journal file must NOT be recreated automatically", journalFile().exists())
         assertEquals(
             "pendingRecoveryIssues must NOT clear when delete dir sync failed",
+            listOf(item.stagedName),
+            repo.pendingRecoveryIssues.value.map { it.stagedName }
+        )
+
+        val warnings = repo.inMemoryRecoveryWarnings.value
+        assertEquals("Must expose an in-memory durability warning", 1, warnings.size)
+        val warning = warnings.single()
+        assertEquals(EncryptedDocumentRepository.RECOVERY_KIND_JOURNAL, warning.kind)
+        assertEquals(EncryptedDocumentRepository.RECOVERY_STATUS_DURABILITY_UNCERTAIN, warning.status)
+        assertEquals("Warning must not expose profileId", "", warning.profileId)
+        assertFalse("Warning detail must not leak profileId", warning.detail.contains(sensitiveProfileId))
+        assertTrue(warning.detail.contains("deletion occurred", ignoreCase = true))
+        assertTrue(warning.detail.contains("durability is uncertain", ignoreCase = true))
+    }
+
+    // 12. CancellationException from directory sync propagates unchanged on upsert and removal
+    @Test
+    fun test12_cancellationFromDirectorySync_propagatesUnchanged() {
+        val repo = buildRepo()
+        val item = entry(".deleting_cancel_sync_${UUID.randomUUID()}")
+
+        cancelDirectorySync.set(true)
+        var upsertCancelled: CancellationException? = null
+        try {
+            repo.upsertRecoveryJournalEntry(item)
+            fail("Expected CancellationException to propagate from upsertRecoveryJournalEntry")
+        } catch (ce: CancellationException) {
+            upsertCancelled = ce
+        }
+        assertNotNull(upsertCancelled)
+        assertEquals("Simulated cancellation during parent directory sync", upsertCancelled?.message)
+        assertTrue("Cancellation must NOT add a durability warning", repo.inMemoryRecoveryWarnings.value.isEmpty())
+        assertTrue("pendingRecoveryIssues must NOT advance on cancellation", repo.pendingRecoveryIssues.value.isEmpty())
+
+        // Now verify removal cancellation propagation as well.
+        cancelDirectorySync.set(false)
+        assertTrue(repo.upsertRecoveryJournalEntry(item).isSuccess)
+        assertEquals(listOf(item.stagedName), repo.pendingRecoveryIssues.value.map { it.stagedName })
+
+        cancelDirectorySync.set(true)
+        var removeCancelled: CancellationException? = null
+        try {
+            repo.removeRecoveryJournalEntry(item.stagedName)
+            fail("Expected CancellationException to propagate from removeRecoveryJournalEntry")
+        } catch (ce: CancellationException) {
+            removeCancelled = ce
+        }
+        assertNotNull(removeCancelled)
+        assertEquals("Simulated cancellation during parent directory sync", removeCancelled?.message)
+        assertTrue("Cancellation must NOT add a durability warning", repo.inMemoryRecoveryWarnings.value.isEmpty())
+        assertEquals(
+            "pendingRecoveryIssues must NOT clear on cancellation",
             listOf(item.stagedName),
             repo.pendingRecoveryIssues.value.map { it.stagedName }
         )
