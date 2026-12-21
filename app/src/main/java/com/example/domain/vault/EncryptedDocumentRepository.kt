@@ -4,6 +4,9 @@ import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
 import android.util.Base64
 import androidx.room.withTransaction
 import com.example.backup.BackupCancellationResult
@@ -174,6 +177,7 @@ class EncryptedDocumentRepository(
     private val fileDeleter: (File) -> Boolean = { file -> file.delete() },
     private val fileRenamer: (File, File) -> Boolean = { src, dst -> src.renameTo(dst) },
     private val journalFileMover: (source: File, target: File) -> Unit = ::atomicReplaceJournalFile,
+    private val journalDirectorySyncer: (directory: File) -> Unit = ::syncDirectoryOrThrow,
     private val transactionRunner: suspend (suspend () -> Unit) -> Unit = { block ->
         if (database != null) {
             database.withTransaction { block() }
@@ -1382,6 +1386,8 @@ class EncryptedDocumentRepository(
         return runCatching {
             writeRecoveryJournal(updated)
             _pendingRecoveryIssues.value = updated
+        }.onFailure { err ->
+            if (err is CancellationException) throw err
         }
     }
 
@@ -1400,6 +1406,8 @@ class EncryptedDocumentRepository(
         return runCatching {
             writeRecoveryJournal(updated)
             _pendingRecoveryIssues.value = updated
+        }.onFailure { err ->
+            if (err is CancellationException) throw err
         }
     }
 
@@ -1409,6 +1417,8 @@ class EncryptedDocumentRepository(
      * - Flushes and fsyncs the temp file before replacement.
      * - Uses strictly atomic replacement ([journalFileMover]); NEVER falls back to overwriting
      *   the destination file directly.
+     * - Synchronizes the parent directory ([journalDirectorySyncer]) AFTER atomic replacement
+     *   or journal deletion so directory-entry updates are flushed honestly.
      * - Cleans up only the temporary file on error without deleting any previous valid journal.
      */
     internal fun writeRecoveryJournal(entries: List<DeletionRecoveryEntry>) {
@@ -1422,6 +1432,10 @@ class EncryptedDocumentRepository(
                 if (!deleted && journalFile.exists()) {
                     throw IOException("Could not remove empty recovery journal file.")
                 }
+                syncParentDirectoryAfterMutation(
+                    operation = "deletion",
+                    directory = vaultRootDir
+                )
             }
             return
         }
@@ -1454,6 +1468,23 @@ class EncryptedDocumentRepository(
             if (!moved && tmpFile.exists()) {
                 runCatching { fileDeleter(tmpFile) }
             }
+        }
+        syncParentDirectoryAfterMutation(
+            operation = "atomic replacement",
+            directory = vaultRootDir
+        )
+    }
+
+    private fun syncParentDirectoryAfterMutation(operation: String, directory: File) {
+        try {
+            journalDirectorySyncer(directory)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            throw IOException(
+                "Recovery journal $operation completed, but parent directory synchronization failed; durability is uncertain.",
+                e
+            )
         }
     }
 
@@ -1606,6 +1637,50 @@ class EncryptedDocumentRepository(
                 target.toPath(),
                 arrayOf(StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
             )
+        }
+
+        /**
+         * Synchronizes a directory descriptor via POSIX `open`/`fsync`/`close` (`android.system.Os`)
+         * so atomic rename and unlink directory-entry updates are flushed to storage.
+         */
+        internal fun syncDirectoryOrThrow(directory: File) {
+            if (!directory.isDirectory) {
+                throw IOException("Cannot sync parent directory; path is not a directory: ${directory.name}")
+            }
+            val fd = try {
+                Os.open(directory.absolutePath, OsConstants.O_RDONLY, 0)
+            } catch (e: ErrnoException) {
+                throw IOException("Failed to open directory for durability sync: ${directory.name}", e)
+            } catch (e: Exception) {
+                throw IOException("Directory durability sync unavailable for ${directory.name}: ${e.message ?: "error"}", e)
+            }
+            var syncError: Throwable? = null
+            try {
+                val stat = Os.fstat(fd)
+                if (!OsConstants.S_ISDIR(stat.st_mode)) {
+                    throw IOException("Opened descriptor is not a directory: ${directory.name}")
+                }
+                Os.fsync(fd)
+            } catch (e: IOException) {
+                syncError = e
+            } catch (e: ErrnoException) {
+                syncError = IOException("Failed to fsync directory: ${directory.name}", e)
+            } catch (e: Exception) {
+                syncError = IOException("Directory fsync failed for ${directory.name}: ${e.message ?: "error"}", e)
+            } finally {
+                try {
+                    Os.close(fd)
+                } catch (closeErr: Exception) {
+                    if (syncError == null) {
+                        syncError = IOException("Failed to close directory descriptor after sync: ${directory.name}", closeErr)
+                    } else {
+                        syncError.addSuppressed(closeErr)
+                    }
+                }
+            }
+            if (syncError != null) {
+                throw syncError
+            }
         }
 
         fun createDefault(

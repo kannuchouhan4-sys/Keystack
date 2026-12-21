@@ -65,9 +65,12 @@ class Milestone912RecoveryJournalTest {
 
     private val blockJournalMove = AtomicBoolean(false)
     private val blockJournalDelete = AtomicBoolean(false)
+    private val failDirectorySync = AtomicBoolean(false)
     private val failRestoreRename = AtomicBoolean(false)
     private val cancelDuringTx = AtomicBoolean(false)
     private val journalMoveCalls = AtomicInteger(0)
+    private val syncedDirectories = mutableListOf<File>()
+    private val operationSequence = mutableListOf<String>()
 
     @Before
     fun setUp() {
@@ -79,9 +82,12 @@ class Milestone912RecoveryJournalTest {
         hwCipher = JcePinHardwareKeyCipher(HardwareSecurityLevel.TEE)
         blockJournalMove.set(false)
         blockJournalDelete.set(false)
+        failDirectorySync.set(false)
         failRestoreRename.set(false)
         cancelDuringTx.set(false)
         journalMoveCalls.set(0)
+        syncedDirectories.clear()
+        operationSequence.clear()
 
         db = Room.inMemoryDatabaseBuilder(context, KeyStackDatabase::class.java)
             .allowMainThreadQueries()
@@ -125,10 +131,18 @@ class Milestone912RecoveryJournalTest {
         },
         journalFileMover = { src, dst ->
             journalMoveCalls.incrementAndGet()
+            operationSequence += "atomic_move"
             if (blockJournalMove.get()) {
                 throw AtomicMoveNotSupportedException(src.path, dst.path, "Simulated unsupported atomic move")
             }
             EncryptedDocumentRepository.atomicReplaceJournalFile(src, dst)
+        },
+        journalDirectorySyncer = { dir ->
+            operationSequence += "dir_sync"
+            syncedDirectories += dir
+            if (failDirectorySync.get()) {
+                throw IOException("Simulated parent directory fsync failure")
+            }
         },
         transactionRunner = { block ->
             if (cancelDuringTx.get()) {
@@ -330,5 +344,68 @@ class Milestone912RecoveryJournalTest {
         assertEquals(saved.stagedName, loaded.getOrThrow().first().stagedName)
         assertEquals(saved.profileId, loaded.getOrThrow().first().profileId)
         assertEquals(saved.status, loaded.getOrThrow().first().status)
+    }
+
+    // 8. Directory sync runs strictly AFTER successful atomic replacement
+    @Test
+    fun test08_directorySync_occursOnlyAfterSuccessfulAtomicReplacement() {
+        val repo = buildRepo()
+        val entryItem = entry(".deleting_sync_order_${UUID.randomUUID()}")
+        assertTrue(repo.upsertRecoveryJournalEntry(entryItem).isSuccess)
+        assertEquals(listOf("atomic_move", "dir_sync"), operationSequence)
+        assertEquals(listOf(vaultRootDir), syncedDirectories)
+    }
+
+    // 9. Directory sync is NOT called when atomic replacement fails and previous journal stays intact
+    @Test
+    fun test09_directorySync_notCalledWhenAtomicReplacementFails() {
+        val repo = buildRepo()
+        val valid = entry(".deleting_valid_${UUID.randomUUID()}")
+        assertTrue(repo.upsertRecoveryJournalEntry(valid).isSuccess)
+        val previous = journalFile().readText(StandardCharsets.UTF_8)
+        operationSequence.clear()
+        syncedDirectories.clear()
+
+        blockJournalMove.set(true)
+        val failEntry = entry(".deleting_fail_${UUID.randomUUID()}", profileId = "prof_fail")
+        assertTrue(repo.upsertRecoveryJournalEntry(failEntry).isFailure)
+        assertEquals(listOf("atomic_move"), operationSequence)
+        assertTrue("Directory sync must NOT be invoked when move failed", syncedDirectories.isEmpty())
+        assertEquals("Existing valid journal must remain intact", previous, journalFile().readText(StandardCharsets.UTF_8))
+    }
+
+    // 10. Directory sync failure after atomic replacement is reported honestly as uncertain durability
+    @Test
+    fun test10_directorySyncFailureAfterReplace_reportedHonestly() {
+        val repo = buildRepo()
+        val item = entry(".deleting_sync_fail_${UUID.randomUUID()}")
+        failDirectorySync.set(true)
+
+        val result = repo.upsertRecoveryJournalEntry(item)
+        assertTrue("Must NOT claim full durability when dir sync fails", result.isFailure)
+        val msg = result.exceptionOrNull()?.message.orEmpty()
+        assertTrue(msg.contains("durability is uncertain", ignoreCase = true))
+        assertTrue("pendingRecoveryIssues must NOT advance when sync failed", repo.pendingRecoveryIssues.value.isEmpty())
+    }
+
+    // 11. Directory sync failure after journal deletion is reported honestly
+    @Test
+    fun test11_directorySyncFailureAfterDeletion_reportedHonestly() {
+        val repo = buildRepo()
+        val item = entry(".deleting_del_sync_fail_${UUID.randomUUID()}")
+        assertTrue(repo.upsertRecoveryJournalEntry(item).isSuccess)
+        assertTrue(journalFile().exists())
+
+        failDirectorySync.set(true)
+        val result = repo.removeRecoveryJournalEntry(item.stagedName)
+        assertTrue("Journal deletion with failed dir sync must report failure", result.isFailure)
+        val msg = result.exceptionOrNull()?.message.orEmpty()
+        assertTrue(msg.contains("deletion", ignoreCase = true))
+        assertTrue(msg.contains("durability is uncertain", ignoreCase = true))
+        assertEquals(
+            "pendingRecoveryIssues must NOT clear when delete dir sync failed",
+            listOf(item.stagedName),
+            repo.pendingRecoveryIssues.value.map { it.stagedName }
+        )
     }
 }
