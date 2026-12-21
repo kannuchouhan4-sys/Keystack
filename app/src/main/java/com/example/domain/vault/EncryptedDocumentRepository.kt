@@ -45,6 +45,17 @@ data class DecryptedViewerFile(
     val documentName: String
 )
 
+sealed interface ProfileDeletionResult {
+    data class Success(val profileId: String) : ProfileDeletionResult
+    data class PartialFailure(
+        val profileId: String,
+        val completedSteps: List<String>,
+        val failedSteps: List<String>,
+        val message: String
+    ) : ProfileDeletionResult
+    data class Failure(val message: String) : ProfileDeletionResult
+}
+
 /**
  * Repository contract for encrypted local document persistence and per-profile isolation.
  */
@@ -60,6 +71,12 @@ interface DocumentRepository {
     suspend fun switchProfile(profileId: String): Result<Unit>
     fun selectAlreadyUnlockedProfile(profileId: String)
     suspend fun deleteProfile(profileId: String): Result<Unit>
+    suspend fun deleteProfileWithReport(profileId: String): ProfileDeletionResult {
+        return deleteProfile(profileId).fold(
+            onSuccess = { ProfileDeletionResult.Success(profileId) },
+            onFailure = { ProfileDeletionResult.Failure(it.message ?: "Could not delete profile.") }
+        )
+    }
 
     suspend fun importAndSaveDocument(
         profileId: String,
@@ -111,7 +128,9 @@ class EncryptedDocumentRepository(
     private val keyManager: ProfileKeyManager,
     private val vaultRootDir: File,
     private val viewerCacheDir: File,
-    private val onDeleteHardwarePinKey: (String) -> Unit = {}
+    private val onDeleteHardwarePinKey: (String) -> Unit = {},
+    private val onCancelProfileBackups: (String) -> Unit = {},
+    private val fileDeleter: (File) -> Boolean = { file -> file.delete() }
 ) : DocumentRepository {
 
     private val _activeProfileId = MutableStateFlow(ProfileKeyManager.DEFAULT_PROFILE_ID)
@@ -201,29 +220,124 @@ class EncryptedDocumentRepository(
         }
     }
 
-    override suspend fun deleteProfile(profileId: String): Result<Unit> = withContext(Dispatchers.IO) {
-        try {
-            keyManager.lockProfile(profileId)
-            _recentActivity.value = emptyList()
-            com.example.security.BiometricKeyHelper.deleteBiometricKey(profileId)
-            onDeleteHardwarePinKey(profileId)
-            val docs = documentDao.getDocumentsForProfile(profileId)
-            val profileDir = profileStorageDir(profileId)
-            docs.forEach { doc ->
-                runCatching { File(profileDir, doc.encryptedFileName).delete() }
-            }
-            runCatching { profileDir.deleteRecursively() }
-            profileDao.deleteProfileById(profileId)
+    override suspend fun deleteProfile(profileId: String): Result<Unit> =
+        when (val result = deleteProfileWithReport(profileId)) {
+            is ProfileDeletionResult.Success -> Result.success(Unit)
+            is ProfileDeletionResult.PartialFailure -> Result.failure(IOException(result.message))
+            is ProfileDeletionResult.Failure -> Result.failure(IOException(result.message))
+        }
 
-            if (_activeProfileId.value == profileId) {
+    /**
+     * Deletes a single profile's local encrypted files, scheduled backup jobs, Room rows
+     * (cascading documents, credentials, backup_state, and pending_remote_uploads), and
+     * Keystore keys.
+     *
+     * HONEST FAILURE SEMANTICS:
+     * - If encrypted files on disk fail to delete, the Room profile record and keys are NOT
+     *   removed so the profile stays intact and recoverable; returns [ProfileDeletionResult.PartialFailure].
+     * - Does NOT claim secure physical erasure from flash storage.
+     * - Never touches another profile or the user's Supabase account.
+     */
+    override suspend fun deleteProfileWithReport(profileId: String): ProfileDeletionResult =
+        withContext(Dispatchers.IO) {
+            val completedSteps = mutableListOf<String>()
+            val failedSteps = mutableListOf<String>()
+
+            val existing = profileDao.getProfileById(profileId)
+                ?: return@withContext ProfileDeletionResult.Failure("Profile not found.")
+
+            keyManager.lockProfile(existing.profileId)
+            _recentActivity.value = emptyList()
+            completedSteps += "Locked profile and cleared in-memory keys"
+
+            try {
+                onCancelProfileBackups(existing.profileId)
+                completedSteps += "Cancelled scheduled background backups"
+            } catch (_: Exception) {
+                failedSteps += "Could not cancel scheduled background backups"
+            }
+
+            // Delete encrypted files BEFORE removing DB row/keys so partial failures remain recoverable.
+            val docs = documentDao.getDocumentsForProfile(existing.profileId)
+            val profileDir = profileStorageDir(existing.profileId)
+            var fileDeletionFailed = false
+
+            docs.forEach { doc ->
+                val targetFile = File(profileDir, doc.encryptedFileName)
+                if (targetFile.exists()) {
+                    val deleted = runCatching { fileDeleter(targetFile) }.getOrDefault(false)
+                    if (!deleted && targetFile.exists()) {
+                        fileDeletionFailed = true
+                    }
+                }
+            }
+
+            if (profileDir.exists()) {
+                val children = profileDir.walkBottomUp().toList()
+                for (entry in children) {
+                    if (entry.exists()) {
+                        val deleted = runCatching { fileDeleter(entry) }.getOrDefault(false)
+                        if (!deleted && entry.exists()) {
+                            fileDeletionFailed = true
+                        }
+                    }
+                }
+            }
+
+            if (fileDeletionFailed) {
+                failedSteps += "Some encrypted local files could not be deleted"
+                return@withContext ProfileDeletionResult.PartialFailure(
+                    profileId = existing.profileId,
+                    completedSteps = completedSteps,
+                    failedSteps = failedSteps,
+                    message = "Deletion stopped because some encrypted files could not be removed. Your profile record and keys were preserved so the vault remains recoverable."
+                )
+            }
+            completedSteps += "Removed local encrypted document files"
+
+            try {
+                profileDao.deleteProfileById(existing.profileId)
+                completedSteps += "Removed profile, documents, credentials, and backup records from database"
+            } catch (_: Exception) {
+                failedSteps += "Could not remove profile records from database"
+                return@withContext ProfileDeletionResult.PartialFailure(
+                    profileId = existing.profileId,
+                    completedSteps = completedSteps,
+                    failedSteps = failedSteps,
+                    message = "Encrypted files were removed, but database records could not be deleted. Please retry deletion."
+                )
+            }
+
+            try {
+                com.example.security.BiometricKeyHelper.deleteBiometricKey(existing.profileId)
+                completedSteps += "Removed profile biometric key"
+            } catch (_: Exception) {
+                failedSteps += "Could not remove profile biometric key"
+            }
+
+            try {
+                onDeleteHardwarePinKey(existing.profileId)
+                completedSteps += "Removed profile hardware PIN key"
+            } catch (_: Exception) {
+                failedSteps += "Could not remove profile hardware PIN key"
+            }
+
+            if (_activeProfileId.value == existing.profileId) {
                 val nextProfile = profileDao.getAllProfiles().firstOrNull()
                 _activeProfileId.value = nextProfile?.profileId ?: ""
             }
-            Result.success(Unit)
-        } catch (e: Exception) {
-            Result.failure(e)
+
+            if (failedSteps.isNotEmpty()) {
+                ProfileDeletionResult.PartialFailure(
+                    profileId = existing.profileId,
+                    completedSteps = completedSteps,
+                    failedSteps = failedSteps,
+                    message = "Profile data was deleted, but some cleanup steps failed: ${failedSteps.joinToString("; ")}."
+                )
+            } else {
+                ProfileDeletionResult.Success(existing.profileId)
+            }
         }
-    }
 
     override suspend fun importAndSaveDocument(
         profileId: String,
@@ -492,10 +606,9 @@ class EncryptedDocumentRepository(
         withContext(Dispatchers.IO) {
             try {
                 val entity = documentDao.getDocumentForProfile(profileId, documentId)
-                val label = entity?.let { runCatching { decryptEntityOrThrow(it).name }.getOrNull() } ?: "Document"
-                if (entity != null) {
-                    runCatching { File(profileStorageDir(profileId), entity.encryptedFileName).delete() }
-                }
+                    ?: return@withContext Result.failure(NoSuchElementException("Document not found in this profile."))
+                val label = runCatching { decryptEntityOrThrow(entity).name }.getOrNull() ?: "Document"
+                runCatching { File(profileStorageDir(profileId), entity.encryptedFileName).delete() }
                 documentDao.deleteDocumentForProfile(profileId, documentId)
                 _recentActivity.update { list ->
                     listOf(

@@ -55,6 +55,10 @@ import com.example.ui.screens.login.ProfileSelectionScreen
 import com.example.ui.screens.login.ProfileUnlockScreen
 import com.example.ui.screens.login.RecoveryScreen
 import com.example.ui.screens.login.SecurityMigrationScreen
+import com.example.ui.screens.account.AccountSettingsScreen
+import com.example.ui.screens.account.EmailChangeOtpScreen
+import com.example.ui.screens.account.EmailChangeScreen
+import com.example.ui.screens.profile.ProfileManagementScreen
 import com.example.ui.screens.profile.ProfileScreen
 import com.example.ui.screens.registration.CreateProfileScreen
 import com.example.ui.screens.registration.FirstDocumentIntroScreen
@@ -1167,21 +1171,21 @@ fun AppNavigation(
                         backupViewModel.dismissMessages()
                         navController.navigate(AppRoutes.BACKUP_RECOVERY) { launchSingleTop = true }
                     },
+                    onProfileManagementClick = {
+                        navController.navigate(AppRoutes.PROFILE_MANAGEMENT) { launchSingleTop = true }
+                    },
                     accountSessionState = authState.sessionState,
+                    onAccountSettingsClick = {
+                        authViewModel.clearAccountBanner()
+                        navController.navigate(AppRoutes.ACCOUNT_SETTINGS) { launchSingleTop = true }
+                    },
                     onAccountSignInClick = {
                         authViewModel.startFlow(AuthOtpMode.LOGIN)
                         navController.navigate(AppRoutes.LOGIN_EMAIL) { launchSingleTop = true }
                     },
                     onAccountSignOutClick = {
-                        authViewModel.signOut(
-                            onSignedOut = {
-                                loginViewModel.clearUnlockSecret()
-                                loginViewModel.clearOtp()
-                                registrationViewModel.clearSecrets()
-                                vaultViewModel.resetFiltersAndViewerOnLogout()
-                                navigateToWelcomeRoot()
-                            }
-                        )
+                        // Account sign-out clears Supabase session tokens ONLY — never locks or deletes local vaults.
+                        authViewModel.signOut()
                     },
                     onOpenThemeSelector = { showThemeSelector = true },
                     onAddDocumentClick = {
@@ -1200,6 +1204,125 @@ fun AppNavigation(
                     onBackClick = { navController.popBackStack() }
                 )
             }
+        }
+
+        composable(
+            route = AppRoutes.PROFILE_MANAGEMENT,
+            enterTransition = { forwardEnter },
+            exitTransition = { forwardExit },
+            popEnterTransition = { popEnter },
+            popExitTransition = { popExit }
+        ) {
+            RequireUnlockedVault(isUnlocked = effectiveUnlocked, navController = navController) {
+                ProfileManagementScreen(
+                    profiles = profileSummaries,
+                    activeProfileId = activeProfileId,
+                    unlockedProfileId = unlockedProfileId,
+                    decryptedActiveDetails = vaultState.auth.decryptedProfileDetails,
+                    onBackClick = { navController.popBackStack() },
+                    onCreateNewProfileClick = {
+                        registrationViewModel.resetFlow()
+                        navController.navigate(AppRoutes.CREATE_PROFILE) { launchSingleTop = true }
+                    },
+                    onRenameActiveProfile = vaultViewModel::renameActiveProfile,
+                    onSwitchProfileClick = { targetId ->
+                        loginViewModel.clearUnlockSecret()
+                        vaultViewModel.switchProfile(targetId)
+                        vaultViewModel.selectProfileForUnlock(targetId)
+                        navigateToUnlockRoot()
+                    },
+                    onDeleteProfileWithReauth = { profileId, confirmText, expectedText, secret, onResult ->
+                        vaultViewModel.deleteProfileWithReauth(
+                            profileId = profileId,
+                            confirmationInput = confirmText,
+                            expectedConfirmation = expectedText,
+                            secret = secret
+                        ) { result ->
+                            onResult(result)
+                            if (result is com.example.domain.vault.ProfileDeletionResult.Success &&
+                                profileId == activeProfileId
+                            ) {
+                                navigateToUnlockRoot()
+                            }
+                        }
+                    }
+                )
+            }
+        }
+
+        composable(
+            route = AppRoutes.ACCOUNT_SETTINGS,
+            enterTransition = { forwardEnter },
+            exitTransition = { forwardExit },
+            popEnterTransition = { popEnter },
+            popExitTransition = { popExit }
+        ) {
+            AccountSettingsScreen(
+                uiState = authState,
+                onBackClick = { navController.popBackStack() },
+                onRefreshClick = { authViewModel.refreshAccountInfo() },
+                onChangeEmailClick = {
+                    authViewModel.clearEmailChangeState()
+                    navController.navigate(AppRoutes.EMAIL_CHANGE) { launchSingleTop = true }
+                },
+                onSignInClick = {
+                    authViewModel.startFlow(AuthOtpMode.LOGIN)
+                    navController.navigate(AppRoutes.LOGIN_EMAIL) { launchSingleTop = true }
+                },
+                onSignOutConfirm = {
+                    // Strictly separate from local vault locking and deletion.
+                    authViewModel.signOut()
+                }
+            )
+        }
+
+        composable(
+            route = AppRoutes.EMAIL_CHANGE,
+            enterTransition = { forwardEnter },
+            exitTransition = { forwardExit },
+            popEnterTransition = { popEnter },
+            popExitTransition = { popExit }
+        ) {
+            EmailChangeScreen(
+                uiState = authState,
+                onNewEmailChange = authViewModel::onPendingEmailChangeInput,
+                onSendCodeClick = {
+                    authViewModel.requestEmailChange(
+                        onDispatched = {
+                            navController.navigate(AppRoutes.EMAIL_CHANGE_OTP) { launchSingleTop = true }
+                        }
+                    )
+                },
+                onBackClick = {
+                    authViewModel.clearEmailChangeState()
+                    navController.popBackStack()
+                }
+            )
+        }
+
+        composable(
+            route = AppRoutes.EMAIL_CHANGE_OTP,
+            enterTransition = { forwardEnter },
+            exitTransition = { forwardExit },
+            popEnterTransition = { popEnter },
+            popExitTransition = { popExit }
+        ) {
+            EmailChangeOtpScreen(
+                uiState = authState,
+                onOtpChange = authViewModel::onEmailChangeOtpChange,
+                onVerifyClick = {
+                    authViewModel.verifyEmailChangeOtp(
+                        onVerified = {
+                            navController.popBackStack(AppRoutes.ACCOUNT_SETTINGS, inclusive = false)
+                        }
+                    )
+                },
+                onResendClick = authViewModel::resendEmailChangeOtp,
+                onCancelClick = {
+                    authViewModel.clearEmailChangeState()
+                    navController.popBackStack(AppRoutes.ACCOUNT_SETTINGS, inclusive = false)
+                }
+            )
         }
 
         composable(

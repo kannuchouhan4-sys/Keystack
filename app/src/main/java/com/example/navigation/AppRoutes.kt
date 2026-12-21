@@ -39,6 +39,10 @@ object AppRoutes {
     const val CREDENTIAL_DETAILS = "credential_details/{$CREDENTIAL_DETAILS_ARG}"
     const val EDIT_CREDENTIAL = "edit_credential/{$CREDENTIAL_DETAILS_ARG}"
     const val PROFILE = "profile"
+    const val PROFILE_MANAGEMENT = "profile_management"
+    const val ACCOUNT_SETTINGS = "account_settings"
+    const val EMAIL_CHANGE = "email_change"
+    const val EMAIL_CHANGE_OTP = "email_change_otp"
     const val BACKUP_RECOVERY = "backup_recovery"
     const val BACKUP_RESTORE_NEW_DEVICE = "backup_restore_new_device"
 

@@ -25,6 +25,7 @@ import com.example.domain.vault.DocumentRepository
 import com.example.domain.vault.DocumentSortOption
 import com.example.domain.vault.DocumentType
 import com.example.domain.vault.PickedDocumentDraft
+import com.example.domain.vault.ProfileDeletionResult
 import com.example.domain.vault.VaultActivityEntry
 import com.example.domain.vault.VaultCredential
 import com.example.domain.vault.VaultDocument
@@ -1099,30 +1100,107 @@ class VaultViewModel(
 
     fun switchProfile(profileId: String) {
         viewModelScope.launch {
+            // Lock and wipe ALL in-memory DEKs, recovery keys, viewer caches, and decrypted UI state first.
+            lockNow()
             repository.switchProfile(profileId).fold(
                 onSuccess = {
-                    repository.clearRecentActivity()
-                    repository.cleanupViewerCache()
-                    _uiState.update {
-                        it.copy(
-                            profileError = null,
-                            docSearchQuery = "",
-                            selectedDocCategory = null,
-                            selectedDocType = null,
-                            credentialSearchQuery = "",
-                            selectedCredentialCategory = null,
-                            form = AddDocumentFormState(),
-                            credentialForm = CredentialFormUiState(),
-                            lastSavedBanner = null,
-                            lastCredentialBanner = null,
-                            auth = AuthSessionUiState()
-                        )
-                    }
+                    _uiState.update { it.copy(profileError = null) }
                 },
                 onFailure = { e ->
                     _uiState.update { it.copy(profileError = e.message ?: "Could not switch profile.") }
                 }
             )
+        }
+    }
+
+    fun renameActiveProfile(
+        firstName: String,
+        lastName: String,
+        onResult: (Boolean, String) -> Unit
+    ) {
+        val profileId = unlockedProfileId.value
+        if (profileId == null) {
+            onResult(false, "Unlock this profile before renaming it.")
+            return
+        }
+        viewModelScope.launch {
+            profileAuthRepository.renameProfile(profileId, firstName, lastName).fold(
+                onSuccess = { updated ->
+                    _uiState.update {
+                        it.copy(
+                            profileError = null,
+                            auth = it.auth.copy(decryptedProfileDetails = updated)
+                        )
+                    }
+                    onResult(true, "Profile name updated securely.")
+                },
+                onFailure = { err ->
+                    onResult(false, err.message ?: "Could not rename profile.")
+                }
+            )
+        }
+    }
+
+    fun deleteProfileWithReauth(
+        profileId: String,
+        confirmationInput: String,
+        expectedConfirmation: String,
+        secret: String,
+        onResult: (ProfileDeletionResult) -> Unit
+    ) {
+        val cleanInput = confirmationInput.trim()
+        val cleanExpected = expectedConfirmation.trim()
+        if (cleanExpected.isEmpty() || !cleanInput.equals(cleanExpected, ignoreCase = false)) {
+            onResult(
+                ProfileDeletionResult.Failure(
+                    "Confirmation text does not match \"$cleanExpected\"."
+                )
+            )
+            return
+        }
+
+        viewModelScope.launch {
+            when (
+                val authCheck = profileAuthRepository.verifyLocalSecretForDeletion(
+                    profileId = profileId,
+                    secretChars = secret.toCharArray()
+                )
+            ) {
+                is LocalUnlockResult.Unlocked -> {
+                    val result = repository.deleteProfileWithReport(profileId)
+                    if (result is ProfileDeletionResult.Success) {
+                        repository.cleanupViewerCache()
+                        if (unlockedProfileId.value == profileId || activeProfileId.value == profileId) {
+                            lockNow()
+                        }
+                        _uiState.update {
+                            it.copy(
+                                profileError = null,
+                                credentialForm = CredentialFormUiState()
+                            )
+                        }
+                    } else if (result is ProfileDeletionResult.PartialFailure) {
+                        _uiState.update { it.copy(profileError = result.message) }
+                    } else if (result is ProfileDeletionResult.Failure) {
+                        _uiState.update { it.copy(profileError = result.message) }
+                    }
+                    onResult(result)
+                }
+                is LocalUnlockResult.RateLimited -> {
+                    val seconds = ((authCheck.remainingMillis + 999L) / 1000L).coerceAtLeast(1L)
+                    onResult(ProfileDeletionResult.Failure("Too many attempts. Try again in ${seconds}s."))
+                }
+                is LocalUnlockResult.NeedsSecuritySetup -> {
+                    onResult(
+                        ProfileDeletionResult.Failure(
+                            "Configure profile security before deleting this legacy profile."
+                        )
+                    )
+                }
+                is LocalUnlockResult.Failed -> {
+                    onResult(ProfileDeletionResult.Failure(authCheck.message))
+                }
+            }
         }
     }
 

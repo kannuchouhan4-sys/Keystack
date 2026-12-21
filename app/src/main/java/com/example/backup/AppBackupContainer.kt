@@ -34,13 +34,18 @@ class AppBackupContainer private constructor(appContext: Context) {
         pinHardwareKeyCipher = pinHardwareKeyCipher
     )
 
+    val preferencesStore: BackupPreferencesStore = DataStoreBackupPreferencesStore(applicationContext)
+    val stateRepository = BackupStateRepository(database.backupStateDao())
+    val scheduler = BackupScheduler(applicationContext, stateRepository)
+
     val documentRepository = EncryptedDocumentRepository(
         profileDao = database.profileDao(),
         documentDao = database.documentDao(),
         keyManager = keyManager,
         vaultRootDir = File(applicationContext.filesDir, EncryptedDocumentRepository.ENCRYPTED_VAULT_DIR),
         viewerCacheDir = File(applicationContext.cacheDir, EncryptedDocumentRepository.VIEWER_CACHE_DIR),
-        onDeleteHardwarePinKey = { id -> pinHardwareKeyCipher.deleteKey(id) }
+        onDeleteHardwarePinKey = { id -> pinHardwareKeyCipher.deleteKey(id) },
+        onCancelProfileBackups = { id -> scheduler.cancelAllForProfile(id) }
     )
 
     val credentialRepository = EncryptedCredentialRepository(
@@ -48,8 +53,6 @@ class AppBackupContainer private constructor(appContext: Context) {
         keyManager = keyManager
     )
 
-    val preferencesStore: BackupPreferencesStore = DataStoreBackupPreferencesStore(applicationContext)
-    val stateRepository = BackupStateRepository(database.backupStateDao())
     val networkChecker: NetworkConnectivityChecker = AndroidNetworkConnectivityChecker(applicationContext)
     val notifier = AndroidBackupNotifier(applicationContext)
     val driveAuthManager: DriveAuthTokenProvider = GoogleIdentityDriveAuthManager(applicationContext)
@@ -69,8 +72,6 @@ class AppBackupContainer private constructor(appContext: Context) {
         preferencesStore = preferencesStore,
         backupStateDao = database.backupStateDao()
     )
-
-    val scheduler = BackupScheduler(applicationContext, stateRepository)
 
     companion object {
         @Volatile

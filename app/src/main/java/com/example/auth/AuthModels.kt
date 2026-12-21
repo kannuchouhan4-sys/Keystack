@@ -73,6 +73,11 @@ data class OtpRequestOutcome(
     val mode: AuthOtpMode
 )
 
+data class EmailChangeOutcome(
+    val maskedPendingEmail: String,
+    val cooldownSeconds: Int
+)
+
 sealed interface SessionRestoreResult {
     data class Restored(val user: AuthAccountUser, val isOfflineFallback: Boolean = false) : SessionRestoreResult
     data object NoSession : SessionRestoreResult
@@ -119,6 +124,15 @@ interface AuthRepository {
     suspend fun restoreSession(): SessionRestoreResult
 
     suspend fun refreshSession(): AuthResult<AuthAccountUser>
+
+    suspend fun refreshAccountInfo(): AuthResult<AuthAccountUser> =
+        AuthResult.Failure(AuthError(AuthErrorKind.SERVICE_UNAVAILABLE, "Account refresh is unavailable."))
+
+    suspend fun requestEmailChange(newEmail: String): AuthResult<EmailChangeOutcome> =
+        AuthResult.Failure(AuthError(AuthErrorKind.SERVICE_UNAVAILABLE, "Email change is unavailable."))
+
+    suspend fun verifyEmailChangeOtp(newEmail: String, code: String): AuthResult<AuthAccountUser> =
+        AuthResult.Failure(AuthError(AuthErrorKind.SERVICE_UNAVAILABLE, "Email change verification is unavailable."))
 
     suspend fun signOut(): AuthResult<Unit>
 

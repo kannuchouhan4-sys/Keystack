@@ -20,6 +20,10 @@ interface SupabaseAuthApiClient {
     suspend fun verifyEmailOtp(email: String, token: String): AuthResult<AuthSession>
     suspend fun refreshSession(refreshToken: String): AuthResult<AuthSession>
     suspend fun fetchUser(accessToken: String): AuthResult<AuthAccountUser>
+    suspend fun requestEmailChange(accessToken: String, newEmail: String): AuthResult<Int?> =
+        AuthResult.Failure(AuthError(AuthErrorKind.SERVICE_UNAVAILABLE, "Email change is unavailable."))
+    suspend fun verifyEmailChangeOtp(email: String, token: String): AuthResult<AuthSession> =
+        AuthResult.Failure(AuthError(AuthErrorKind.SERVICE_UNAVAILABLE, "Email change verification is unavailable."))
     suspend fun signOut(accessToken: String): AuthResult<Unit>
 }
 
@@ -128,6 +132,49 @@ class OkHttpSupabaseAuthApiClient(
                             AuthError(AuthErrorKind.SERVICE_UNAVAILABLE, "Received an incomplete account response.")
                         )
                     }
+                } else {
+                    null
+                }
+            }
+        }
+
+    override suspend fun requestEmailChange(accessToken: String, newEmail: String): AuthResult<Int?> =
+        withContext(Dispatchers.IO) {
+            if (!config.isConfigured) return@withContext notConfiguredFailure()
+            val bodyJson = JSONObject().apply {
+                put("email", newEmail)
+            }.toString()
+
+            val request = baseRequest("${config.normalizedUrl}/auth/v1/user")
+                .header("Authorization", "Bearer $accessToken")
+                .put(bodyJson.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+
+            executeCall(request) { code, _, retryAfter ->
+                if (code in 200..299) {
+                    AuthResult.Success(retryAfter)
+                } else {
+                    null
+                }
+            }
+        }
+
+    override suspend fun verifyEmailChangeOtp(email: String, token: String): AuthResult<AuthSession> =
+        withContext(Dispatchers.IO) {
+            if (!config.isConfigured) return@withContext notConfiguredFailure()
+            val bodyJson = JSONObject().apply {
+                put("email", email)
+                put("token", token)
+                put("type", "email_change")
+            }.toString()
+
+            val request = baseRequest("${config.normalizedUrl}/auth/v1/verify")
+                .post(bodyJson.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+
+            executeCall(request) { code, body, _ ->
+                if (code in 200..299) {
+                    parseSession(body)
                 } else {
                     null
                 }
@@ -280,6 +327,13 @@ class OkHttpSupabaseAuthApiClient(
                 AuthError(
                     kind = AuthErrorKind.EXPIRED_OTP,
                     message = "This verification code has expired. Request a new code and try again."
+                )
+            }
+            errorCode == "email_exists" || rawMsg.contains("already been registered") ||
+                rawMsg.contains("already registered") || rawMsg.contains("already in use") -> {
+                AuthError(
+                    kind = AuthErrorKind.INVALID_EMAIL,
+                    message = "This email address cannot be used for this account change."
                 )
             }
             errorCode == "otp_disabled" || errorCode == "signup_disabled" ||

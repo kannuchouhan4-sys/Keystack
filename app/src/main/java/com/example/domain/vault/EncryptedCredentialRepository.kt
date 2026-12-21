@@ -144,6 +144,8 @@ class EncryptedCredentialRepository(
         credentialId: String
     ): Result<Unit> = withContext(Dispatchers.IO) {
         try {
+            credentialDao.getCredentialForProfile(profileId, credentialId)
+                ?: return@withContext Result.failure(NoSuchElementException("Credential not found in this profile."))
             credentialDao.deleteCredentialForProfile(profileId, credentialId)
             Result.success(Unit)
         } catch (e: Exception) {

@@ -149,6 +149,12 @@ class ProfileAuthRepository(
             verifyEnvelopeMatchesDek(profileId, recoveryKey.toCharArray(), recoveryEnvelope, dek, isRecovery = true)
 
             val encryptedInfo = encryptProfileDetails(profileId, normalizedDetails, dek)
+            // Verify profile metadata decrypts cleanly before persisting so partial profiles cannot appear usable.
+            val verifiedDetails = decryptProfileDetailsOrNull(profileId, encryptedInfo, dek)
+                ?: throw VaultCryptoException("Encrypted profile metadata verification failed.")
+            if (verifiedDetails.firstName != normalizedDetails.firstName.trim()) {
+                throw VaultCryptoException("Encrypted profile metadata verification failed.")
+            }
             // Store ONLY a random non-sensitive identifier in plaintext Room column.
             val opaqueDisplayTag = generateOpaqueVaultTag()
             val methodStr = when (normalizedDetails.securityMethod) {
@@ -561,6 +567,134 @@ class ProfileAuthRepository(
                 Result.failure(e)
             }
         }
+
+    /**
+     * Securely renames an unlocked profile by updating its encrypted metadata blob ONLY.
+     * Never writes the personal name to plaintext `displayLabel`, logs, or notifications.
+     */
+    suspend fun renameProfile(
+        profileId: String,
+        newFirstName: String,
+        newLastName: String = ""
+    ): Result<RegisteredProfileDetails> = withContext(Dispatchers.IO) {
+        try {
+            val cleanFirst = newFirstName.trim()
+            val cleanLast = newLastName.trim()
+            if (cleanFirst.isEmpty()) {
+                return@withContext Result.failure(IllegalArgumentException("Profile name is required."))
+            }
+            if (cleanFirst.length > 60 || cleanLast.length > 60) {
+                return@withContext Result.failure(IllegalArgumentException("Profile name must be 60 characters or fewer."))
+            }
+            val entity = profileDao.getProfileById(profileId)
+                ?: return@withContext Result.failure(IllegalArgumentException("Profile not found."))
+            if (!entity.isSecurityConfigured) {
+                return@withContext Result.failure(IllegalStateException("Configure profile security before renaming."))
+            }
+
+            val updatedDetailsAndCipher = keyManager.withProfileKey(profileId) { dek ->
+                val current = decryptProfileDetailsOrNull(profileId, entity.encryptedProfileInfoBase64, dek)
+                    ?: RegisteredProfileDetails(
+                        firstName = cleanFirst,
+                        lastName = cleanLast,
+                        email = "",
+                        countryCode = "+91",
+                        mobileNumber = "",
+                        dateOfBirthMillis = null,
+                        gender = "",
+                        photoUriString = null,
+                        securityMethod = if (entity.securityMethod == ProfileEntity.SECURITY_METHOD_PASSWORD) {
+                            ProfileSecurityMethod.PASSWORD
+                        } else {
+                            ProfileSecurityMethod.PIN
+                        },
+                        createdAtMillis = entity.createdAtMillis
+                    )
+                val updated = current.copy(firstName = cleanFirst, lastName = cleanLast)
+                val encrypted = encryptProfileDetails(profileId, updated, dek)
+                // Verify round-trip before persisting to Room.
+                val roundTrip = decryptProfileDetailsOrNull(profileId, encrypted, dek)
+                    ?: throw VaultCryptoException("Renamed profile metadata verification failed.")
+                if (roundTrip.firstName != cleanFirst || roundTrip.lastName != cleanLast) {
+                    throw VaultCryptoException("Renamed profile metadata verification failed.")
+                }
+                updated to encrypted
+            }
+
+            profileDao.updateEncryptedProfileInfo(profileId, updatedDetailsAndCipher.second)
+            Result.success(updatedDetailsAndCipher.first)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Re-authenticates the profile's PIN/password specifically for destructive actions such as
+     * profile deletion, enforcing existing rate limits without retaining the unwrapped DEK in memory.
+     */
+    suspend fun verifyLocalSecretForDeletion(
+        profileId: String,
+        secretChars: CharArray,
+        nowMillis: Long = System.currentTimeMillis()
+    ): LocalUnlockResult = withContext(Dispatchers.IO) {
+        try {
+            val entity = profileDao.getProfileById(profileId)
+                ?: return@withContext LocalUnlockResult.Failed("Profile not found.", attempts = 0)
+            if (!entity.isSecurityConfigured) {
+                return@withContext LocalUnlockResult.NeedsSecuritySetup(profileId)
+            }
+            if (entity.lockoutUntilMillis > nowMillis) {
+                return@withContext LocalUnlockResult.RateLimited(
+                    remainingMillis = entity.lockoutUntilMillis - nowMillis,
+                    attempts = entity.failedAttempts
+                )
+            }
+            val pinEnvelope = entity.pinKeyEnvelopeBase64
+                ?: return@withContext LocalUnlockResult.Failed(
+                    "Authentication record is corrupted. Use your recovery key.",
+                    attempts = entity.failedAttempts
+                )
+
+            val dek = try {
+                ProfileKeyEnvelopes.unwrapDekWithSecret(
+                    profileId = profileId,
+                    secretChars = secretChars,
+                    envelopeJson = pinEnvelope,
+                    pinHardwareKeyCipher = pinHardwareKeyCipher
+                )
+            } catch (e: PinHardwareKeyInvalidatedException) {
+                return@withContext LocalUnlockResult.Failed(
+                    message = e.message ?: "Device PIN protection key was invalidated.",
+                    attempts = entity.failedAttempts
+                )
+            } catch (e: PinHardwareUnavailableException) {
+                return@withContext LocalUnlockResult.Failed(
+                    message = e.message ?: "Device Keystore is currently unavailable.",
+                    attempts = entity.failedAttempts
+                )
+            } catch (e: VaultCryptoException) {
+                val nextAttempts = entity.failedAttempts + 1
+                val delayMs = computeLockoutDelayMillis(nextAttempts)
+                val lockoutUntil = if (delayMs > 0L) nowMillis + delayMs else 0L
+                profileDao.updateFailureState(profileId, nextAttempts, lockoutUntil)
+                val msg = if (delayMs > 0L) {
+                    "Incorrect PIN or password. Try again in ${delayMs / 1000}s."
+                } else {
+                    e.message ?: "Incorrect PIN or password."
+                }
+                return@withContext LocalUnlockResult.Failed(msg, attempts = nextAttempts, lockoutMillis = delayMs)
+            }
+
+            try {
+                profileDao.updateFailureState(profileId, 0, 0L)
+                LocalUnlockResult.Unlocked(profileId)
+            } finally {
+                dek.fill(0)
+            }
+        } finally {
+            secretChars.fill('\u0000')
+        }
+    }
 
     fun lockAll() {
         keyManager.lockAll()

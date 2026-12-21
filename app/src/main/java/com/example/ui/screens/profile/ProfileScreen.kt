@@ -125,7 +125,9 @@ fun ProfileScreen(
     onSelectAutoLockTimeout: (AutoLockTimeout) -> Unit,
     onLockNowClick: () -> Unit,
     onBackupRecoveryClick: () -> Unit = {},
+    onProfileManagementClick: () -> Unit = {},
     accountSessionState: AccountSessionState = AccountSessionState.SignedOut,
+    onAccountSettingsClick: () -> Unit = {},
     onAccountSignInClick: () -> Unit = {},
     onAccountSignOutClick: () -> Unit = {},
     onOpenThemeSelector: () -> Unit,
@@ -409,7 +411,7 @@ fun ProfileScreen(
                             icon = Icons.Outlined.ManageAccounts,
                             title = "Profile Management",
                             subtitle = "${profiles.size.coerceAtLeast(1)} isolated local ${if (profiles.size == 1) "profile" else "profiles"}",
-                            onClick = { showProfilesSheet = true },
+                            onClick = onProfileManagementClick,
                             modifier = Modifier.testTag("profile_manage_button")
                         )
                         VaultDivider(modifier = Modifier.padding(horizontal = 16.dp))
@@ -432,7 +434,7 @@ fun ProfileScreen(
                         ProfileMenuRow(
                             icon = Icons.Outlined.Info,
                             title = "About KeyStack",
-                            subtitle = "Milestone 8 · Supabase Email OTP & encrypted vaults",
+                            subtitle = "Milestone 9 · Account & profile management",
                             onClick = { showAboutDialog = true },
                             modifier = Modifier.testTag("profile_about_button")
                         )
@@ -466,15 +468,7 @@ fun ProfileScreen(
                             icon = Icons.Outlined.PersonOutline,
                             title = accountTitle,
                             subtitle = accountSubtitle,
-                            onClick = {
-                                if (accountSessionState is AccountSessionState.Authenticated ||
-                                    accountSessionState is AccountSessionState.SignOutFailed
-                                ) {
-                                    showSignOutAccountDialog = true
-                                } else {
-                                    onAccountSignInClick()
-                                }
-                            },
+                            onClick = onAccountSettingsClick,
                             modifier = Modifier.testTag("profile_account_session_row")
                         )
                         if (accountSessionState is AccountSessionState.Authenticated) {
@@ -1041,7 +1035,7 @@ private fun LocalProfilesSheet(
 }
 
 @Composable
-private fun ProfileMenuRow(
+internal fun ProfileMenuRow(
     icon: ImageVector,
     title: String,
     subtitle: String,

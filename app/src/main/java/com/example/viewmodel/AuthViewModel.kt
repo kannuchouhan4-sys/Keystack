@@ -44,7 +44,21 @@ data class AuthUiState(
     val otpExpiryMinutesHint: Int = 10,
 
     val signOutLoading: Boolean = false,
-    val networkNotice: String? = null
+    val networkNotice: String? = null,
+
+    // Milestone 9: Account settings & email-change OTP state
+    val accountRefreshing: Boolean = false,
+    val accountBanner: IntegrationBanner? = null,
+    val pendingEmailChange: String = "",
+    val pendingEmailChangeMasked: String = "",
+    val emailChangeError: String? = null,
+    val emailChangeLoading: Boolean = false,
+    val emailChangeBanner: IntegrationBanner? = null,
+    val emailChangeOtpCode: String = "",
+    val emailChangeOtpError: String? = null,
+    val emailChangeOtpLoading: Boolean = false,
+    val emailChangeOtpBanner: IntegrationBanner? = null,
+    val emailChangeResendSeconds: Int = 0
 ) {
     val authenticatedUser: AuthAccountUser?
         get() = (sessionState as? AccountSessionState.Authenticated)?.user
@@ -77,8 +91,11 @@ class AuthViewModel(
     val uiState: StateFlow<AuthUiState> = _uiState.asStateFlow()
 
     private var countdownJob: Job? = null
+    private var emailChangeCountdownJob: Job? = null
     private var otpRequestJob: Job? = null
     private var otpVerifyJob: Job? = null
+    private var emailChangeRequestJob: Job? = null
+    private var emailChangeVerifyJob: Job? = null
 
     fun startFlow(mode: AuthOtpMode) {
         countdownJob?.cancel()
@@ -405,8 +422,11 @@ class AuthViewModel(
         viewModelScope.launch {
             _uiState.update { it.copy(signOutLoading = true) }
             countdownJob?.cancel()
+            emailChangeCountdownJob?.cancel()
             otpRequestJob?.cancel()
             otpVerifyJob?.cancel()
+            emailChangeRequestJob?.cancel()
+            emailChangeVerifyJob?.cancel()
             try {
                 when (val result = authRepository.signOut()) {
                     is AuthResult.Success -> {
@@ -478,11 +498,298 @@ class AuthViewModel(
         }
     }
 
+    // ---- Milestone 9: Account Refresh & Email Change OTP ----
+
+    fun clearAccountBanner() {
+        _uiState.update { it.copy(accountBanner = null) }
+    }
+
+    fun refreshAccountInfo() {
+        if (_uiState.value.accountRefreshing) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(accountRefreshing = true, accountBanner = null) }
+            try {
+                when (val result = authRepository.refreshAccountInfo()) {
+                    is AuthResult.Success -> {
+                        _uiState.update {
+                            it.copy(
+                                accountRefreshing = false,
+                                sessionState = AccountSessionState.Authenticated(
+                                    user = result.value,
+                                    isOffline = false
+                                ),
+                                networkNotice = null,
+                                accountBanner = IntegrationBanner(
+                                    message = "Account details refreshed.",
+                                    kind = IntegrationBannerKind.SUCCESS
+                                )
+                            )
+                        }
+                    }
+                    is AuthResult.Failure -> {
+                        val isOffline = result.error.kind == AuthErrorKind.NETWORK_UNAVAILABLE ||
+                            result.error.kind == AuthErrorKind.SERVICE_UNAVAILABLE
+                        _uiState.update {
+                            it.copy(
+                                accountRefreshing = false,
+                                sessionState = if (isOffline && it.authenticatedUser != null) {
+                                    AccountSessionState.Authenticated(
+                                        user = it.authenticatedUser!!,
+                                        isOffline = true,
+                                        statusNotice = "Offline — local encrypted vault remains available."
+                                    )
+                                } else {
+                                    authRepository.currentSessionState
+                                },
+                                networkNotice = if (isOffline) result.error.message else it.networkNotice,
+                                accountBanner = IntegrationBanner(
+                                    message = result.error.message,
+                                    kind = if (result.error.kind == AuthErrorKind.NOT_CONFIGURED) {
+                                        IntegrationBannerKind.INFO
+                                    } else {
+                                        IntegrationBannerKind.ERROR
+                                    }
+                                )
+                            )
+                        }
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            }
+        }
+    }
+
+    fun onPendingEmailChangeInput(value: String) {
+        _uiState.update {
+            it.copy(
+                pendingEmailChange = value,
+                pendingEmailChangeMasked = SupabaseAuthConfig.maskEmail(value),
+                emailChangeError = null,
+                emailChangeBanner = null
+            )
+        }
+    }
+
+    fun onEmailChangeOtpChange(raw: String) {
+        val digits = raw.filter { it.isDigit() }.take(6)
+        _uiState.update {
+            it.copy(
+                emailChangeOtpCode = digits,
+                emailChangeOtpError = null,
+                emailChangeOtpBanner = null
+            )
+        }
+    }
+
+    fun requestEmailChange(onDispatched: () -> Unit = {}) {
+        val current = _uiState.value
+        if (current.emailChangeLoading || emailChangeRequestJob?.isActive == true) return
+        val trimmed = current.pendingEmailChange.trim()
+        val emailErr = FormValidators.validateEmail(trimmed)
+        if (emailErr != null) {
+            _uiState.update { it.copy(emailChangeError = emailErr, emailChangeBanner = null) }
+            return
+        }
+
+        emailChangeRequestJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    emailChangeLoading = true,
+                    emailChangeError = null,
+                    emailChangeBanner = null,
+                    pendingEmailChangeMasked = SupabaseAuthConfig.maskEmail(trimmed)
+                )
+            }
+            try {
+                when (val result = authRepository.requestEmailChange(trimmed)) {
+                    is AuthResult.Success -> {
+                        _uiState.update {
+                            it.copy(
+                                emailChangeLoading = false,
+                                pendingEmailChangeMasked = result.value.maskedPendingEmail,
+                                emailChangeOtpCode = "",
+                                emailChangeOtpError = null,
+                                emailChangeOtpBanner = null,
+                                emailChangeBanner = IntegrationBanner(
+                                    message = "Verification code sent to ${result.value.maskedPendingEmail}. Your current email stays active until verified.",
+                                    kind = IntegrationBannerKind.SUCCESS
+                                )
+                            )
+                        }
+                        startEmailChangeCountdown(result.value.cooldownSeconds)
+                        onDispatched()
+                    }
+                    is AuthResult.Failure -> {
+                        result.error.retryAfterSeconds?.let { wait ->
+                            if (wait > 0) startEmailChangeCountdown(wait)
+                        }
+                        _uiState.update {
+                            it.copy(
+                                emailChangeLoading = false,
+                                emailChangeBanner = IntegrationBanner(
+                                    message = result.error.message,
+                                    kind = if (result.error.kind == AuthErrorKind.NOT_CONFIGURED) {
+                                        IntegrationBannerKind.INFO
+                                    } else {
+                                        IntegrationBannerKind.ERROR
+                                    }
+                                )
+                            )
+                        }
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            }
+        }
+    }
+
+    fun resendEmailChangeOtp() {
+        val current = _uiState.value
+        if (current.emailChangeResendSeconds > 0 || current.emailChangeOtpLoading || emailChangeRequestJob?.isActive == true) {
+            return
+        }
+        val trimmed = current.pendingEmailChange.trim()
+        emailChangeRequestJob = viewModelScope.launch {
+            _uiState.update { it.copy(emailChangeOtpLoading = true, emailChangeOtpError = null, emailChangeOtpBanner = null) }
+            try {
+                when (val result = authRepository.requestEmailChange(trimmed)) {
+                    is AuthResult.Success -> {
+                        _uiState.update {
+                            it.copy(
+                                emailChangeOtpLoading = false,
+                                emailChangeOtpCode = "",
+                                pendingEmailChangeMasked = result.value.maskedPendingEmail,
+                                emailChangeOtpBanner = IntegrationBanner(
+                                    message = "A new 6-digit code was sent to ${result.value.maskedPendingEmail}.",
+                                    kind = IntegrationBannerKind.SUCCESS
+                                )
+                            )
+                        }
+                        startEmailChangeCountdown(result.value.cooldownSeconds)
+                    }
+                    is AuthResult.Failure -> {
+                        result.error.retryAfterSeconds?.let { wait ->
+                            if (wait > 0) startEmailChangeCountdown(wait)
+                        }
+                        _uiState.update {
+                            it.copy(
+                                emailChangeOtpLoading = false,
+                                emailChangeOtpBanner = IntegrationBanner(
+                                    message = result.error.message,
+                                    kind = IntegrationBannerKind.ERROR
+                                )
+                            )
+                        }
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            }
+        }
+    }
+
+    fun verifyEmailChangeOtp(onVerified: (AuthAccountUser) -> Unit = {}) {
+        val current = _uiState.value
+        if (current.emailChangeOtpLoading || emailChangeVerifyJob?.isActive == true) return
+        val otpErr = FormValidators.validateOtp(current.emailChangeOtpCode)
+        if (otpErr != null) {
+            _uiState.update { it.copy(emailChangeOtpError = otpErr, emailChangeOtpBanner = null) }
+            return
+        }
+
+        val pendingEmail = current.pendingEmailChange.trim()
+        val code = current.emailChangeOtpCode
+        emailChangeVerifyJob = viewModelScope.launch {
+            _uiState.update { it.copy(emailChangeOtpLoading = true, emailChangeOtpError = null, emailChangeOtpBanner = null) }
+            try {
+                when (val result = authRepository.verifyEmailChangeOtp(pendingEmail, code)) {
+                    is AuthResult.Success -> {
+                        emailChangeCountdownJob?.cancel()
+                        _uiState.update {
+                            it.copy(
+                                sessionState = AccountSessionState.Authenticated(
+                                    user = result.value,
+                                    isOffline = false
+                                ),
+                                accountBanner = IntegrationBanner(
+                                    message = "Account email updated and verified.",
+                                    kind = IntegrationBannerKind.SUCCESS
+                                ),
+                                pendingEmailChange = "",
+                                pendingEmailChangeMasked = "",
+                                emailChangeError = null,
+                                emailChangeLoading = false,
+                                emailChangeBanner = null,
+                                emailChangeOtpCode = "",
+                                emailChangeOtpError = null,
+                                emailChangeOtpLoading = false,
+                                emailChangeOtpBanner = null,
+                                emailChangeResendSeconds = 0
+                            )
+                        }
+                        onVerified(result.value)
+                    }
+                    is AuthResult.Failure -> {
+                        val isExpired = result.error.kind == AuthErrorKind.EXPIRED_OTP
+                        _uiState.update {
+                            it.copy(
+                                emailChangeOtpLoading = false,
+                                emailChangeOtpCode = if (isExpired) "" else it.emailChangeOtpCode,
+                                emailChangeOtpError = result.error.message
+                            )
+                        }
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            }
+        }
+    }
+
+    fun clearEmailChangeState() {
+        emailChangeCountdownJob?.cancel()
+        emailChangeRequestJob?.cancel()
+        emailChangeVerifyJob?.cancel()
+        _uiState.update {
+            it.copy(
+                pendingEmailChange = "",
+                pendingEmailChangeMasked = "",
+                emailChangeError = null,
+                emailChangeLoading = false,
+                emailChangeBanner = null,
+                emailChangeOtpCode = "",
+                emailChangeOtpError = null,
+                emailChangeOtpLoading = false,
+                emailChangeOtpBanner = null,
+                emailChangeResendSeconds = 0
+            )
+        }
+    }
+
+    private fun startEmailChangeCountdown(seconds: Int) {
+        emailChangeCountdownJob?.cancel()
+        if (seconds <= 0) {
+            _uiState.update { it.copy(emailChangeResendSeconds = 0) }
+            return
+        }
+        emailChangeCountdownJob = viewModelScope.launch {
+            for (remaining in seconds downTo 0) {
+                _uiState.update { it.copy(emailChangeResendSeconds = remaining) }
+                if (remaining > 0) delay(1_000L)
+            }
+        }
+    }
+
     override fun onCleared() {
         countdownJob?.cancel()
+        emailChangeCountdownJob?.cancel()
         otpRequestJob?.cancel()
         otpVerifyJob?.cancel()
-        _uiState.update { it.copy(otpCode = "") }
+        emailChangeRequestJob?.cancel()
+        emailChangeVerifyJob?.cancel()
+        _uiState.update { it.copy(otpCode = "", emailChangeOtpCode = "") }
         super.onCleared()
     }
 

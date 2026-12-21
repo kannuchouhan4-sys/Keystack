@@ -371,6 +371,254 @@ class SupabaseAuthRepository(
         }
     }
 
+    override suspend fun refreshAccountInfo(): AuthResult<AuthAccountUser> {
+        sessionMutex.lock()
+        return try {
+            val stored = inMemorySession ?: sessionStore.load()
+                ?: run {
+                    sessionState = AccountSessionState.SignedOut
+                    return AuthResult.Failure(
+                        AuthError(AuthErrorKind.SESSION_EXPIRED, "No active account session. Sign in again.")
+                    )
+                }
+            if (!config.isConfigured) {
+                return AuthResult.Failure(
+                    AuthError(
+                        AuthErrorKind.NOT_CONFIGURED,
+                        "Supabase Auth is not configured yet. Add SUPABASE_URL and SUPABASE_ANON_KEY in AI Studio Secrets."
+                    )
+                )
+            }
+
+            when (val userResult = apiClient.fetchUser(stored.accessToken)) {
+                is AuthResult.Success -> {
+                    val updated = stored.copy(user = userResult.value)
+                    try {
+                        sessionStore.save(updated)
+                        inMemorySession = updated
+                        sessionState = AccountSessionState.Authenticated(user = updated.user, isOffline = false)
+                        AuthResult.Success(updated.user)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Exception) {
+                        logger.logEvent("account_refresh_storage_failure", "persisted=false")
+                        AuthResult.Failure(
+                            AuthError(
+                                AuthErrorKind.STORAGE_ERROR,
+                                "Account details were retrieved, but could not be saved locally."
+                            )
+                        )
+                    }
+                }
+                is AuthResult.Failure -> {
+                    when (userResult.error.kind) {
+                        AuthErrorKind.SESSION_EXPIRED -> {
+                            when (val refreshed = refreshInternal(stored.refreshToken)) {
+                                is AuthResult.Success -> AuthResult.Success(refreshed.value.user)
+                                is AuthResult.Failure -> {
+                                    if (refreshed.error.kind != AuthErrorKind.NETWORK_UNAVAILABLE &&
+                                        refreshed.error.kind != AuthErrorKind.SERVICE_UNAVAILABLE &&
+                                        refreshed.error.kind != AuthErrorKind.STORAGE_ERROR
+                                    ) {
+                                        clearSessionInternal()
+                                        sessionState = AccountSessionState.SessionExpired(refreshed.error.message)
+                                    }
+                                    refreshed
+                                }
+                            }
+                        }
+                        AuthErrorKind.NETWORK_UNAVAILABLE, AuthErrorKind.SERVICE_UNAVAILABLE -> {
+                            inMemorySession = stored
+                            sessionState = AccountSessionState.Authenticated(
+                                user = stored.user,
+                                isOffline = true,
+                                statusNotice = "Offline — local encrypted vault remains available."
+                            )
+                            userResult
+                        }
+                        else -> userResult
+                    }
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } finally {
+            sessionMutex.unlock()
+        }
+    }
+
+    override suspend fun requestEmailChange(newEmail: String): AuthResult<EmailChangeOutcome> {
+        val normalizedNewEmail = newEmail.trim().lowercase()
+        val emailError = FormValidators.validateEmail(normalizedNewEmail)
+        if (emailError != null) {
+            return AuthResult.Failure(AuthError(AuthErrorKind.INVALID_EMAIL, emailError))
+        }
+        if (!config.isConfigured) {
+            return AuthResult.Failure(
+                AuthError(
+                    AuthErrorKind.NOT_CONFIGURED,
+                    "Supabase Auth is not configured yet. Add SUPABASE_URL and SUPABASE_ANON_KEY in AI Studio Secrets."
+                )
+            )
+        }
+        val activeSession = sessionMutex.lock().let {
+            try {
+                inMemorySession ?: sessionStore.load()
+            } finally {
+                sessionMutex.unlock()
+            }
+        } ?: return AuthResult.Failure(
+            AuthError(AuthErrorKind.SESSION_EXPIRED, "Sign in again before changing your account email.")
+        )
+
+        if (activeSession.user.email.equals(normalizedNewEmail, ignoreCase = true)) {
+            return AuthResult.Failure(
+                AuthError(AuthErrorKind.INVALID_EMAIL, "Enter a different email address from your current account email.")
+            )
+        }
+
+        val now = nowEpochSeconds()
+        if (cooldownUntilEpochSeconds > now) {
+            val remaining = (cooldownUntilEpochSeconds - now).toInt().coerceAtLeast(1)
+            return AuthResult.Failure(
+                AuthError(
+                    kind = AuthErrorKind.RATE_LIMITED,
+                    message = "Please wait ${remaining}s before requesting another email change code.",
+                    retryAfterSeconds = remaining
+                )
+            )
+        }
+
+        if (!requestOtpMutex.tryLock()) {
+            return AuthResult.Failure(
+                AuthError(AuthErrorKind.DUPLICATE_REQUEST, "An email verification request is already in progress.")
+            )
+        }
+
+        return try {
+            // IMPORTANT: Never alter inMemorySession or sessionStore email before Supabase confirms OTP.
+            logger.logEvent(
+                "email_change_request_start",
+                RedactingAuthLogFilter.redact("newEmail=${SupabaseAuthConfig.maskEmail(normalizedNewEmail)}")
+            )
+            var response = apiClient.requestEmailChange(activeSession.accessToken, normalizedNewEmail)
+            if (response is AuthResult.Failure && response.error.kind == AuthErrorKind.SESSION_EXPIRED) {
+                val refreshed = sessionMutex.lock().let {
+                    try {
+                        refreshInternal(activeSession.refreshToken)
+                    } finally {
+                        sessionMutex.unlock()
+                    }
+                }
+                if (refreshed is AuthResult.Success) {
+                    response = apiClient.requestEmailChange(refreshed.value.accessToken, normalizedNewEmail)
+                } else if (refreshed is AuthResult.Failure) {
+                    return refreshed
+                }
+            }
+
+            when (response) {
+                is AuthResult.Success -> {
+                    val cooldown = (response.value ?: config.defaultResendCooldownSeconds).coerceAtLeast(1)
+                    cooldownUntilEpochSeconds = nowEpochSeconds() + cooldown
+                    logger.logEvent("email_change_request_success", "confirmed=false")
+                    AuthResult.Success(
+                        EmailChangeOutcome(
+                            maskedPendingEmail = SupabaseAuthConfig.maskEmail(normalizedNewEmail),
+                            cooldownSeconds = cooldown
+                        )
+                    )
+                }
+                is AuthResult.Failure -> {
+                    if (response.error.kind == AuthErrorKind.RATE_LIMITED) {
+                        val wait = (response.error.retryAfterSeconds ?: config.defaultResendCooldownSeconds).coerceAtLeast(1)
+                        cooldownUntilEpochSeconds = nowEpochSeconds() + wait
+                    }
+                    logger.logEvent("email_change_request_failure", "kind=${response.error.kind.name}")
+                    response
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } finally {
+            requestOtpMutex.unlock()
+        }
+    }
+
+    override suspend fun verifyEmailChangeOtp(
+        newEmail: String,
+        code: String
+    ): AuthResult<AuthAccountUser> {
+        val normalizedNewEmail = newEmail.trim().lowercase()
+        val emailError = FormValidators.validateEmail(normalizedNewEmail)
+        if (emailError != null) {
+            return AuthResult.Failure(AuthError(AuthErrorKind.INVALID_EMAIL, emailError))
+        }
+        val cleanCode = code.trim()
+        val otpError = FormValidators.validateOtp(cleanCode)
+        if (otpError != null) {
+            return AuthResult.Failure(AuthError(AuthErrorKind.INVALID_OTP, otpError))
+        }
+        if (!config.isConfigured) {
+            return AuthResult.Failure(
+                AuthError(
+                    AuthErrorKind.NOT_CONFIGURED,
+                    "Supabase Auth is not configured yet. Add SUPABASE_URL and SUPABASE_ANON_KEY in AI Studio Secrets."
+                )
+            )
+        }
+        if (!verifyOtpMutex.tryLock()) {
+            return AuthResult.Failure(
+                AuthError(AuthErrorKind.DUPLICATE_REQUEST, "Email change verification is already in progress.")
+            )
+        }
+
+        return try {
+            logger.logEvent("email_change_verify_start", "type=email_change")
+            when (val response = apiClient.verifyEmailChangeOtp(normalizedNewEmail, cleanCode)) {
+                is AuthResult.Success -> {
+                    val confirmedSession = response.value
+                    try {
+                        saveSessionLocked(confirmedSession)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Exception) {
+                        logger.logEvent("email_change_verify_storage_failure", "persisted=false")
+                        return AuthResult.Failure(
+                            AuthError(
+                                AuthErrorKind.STORAGE_ERROR,
+                                "Your email was verified by the server, but the updated session could not be saved locally."
+                            )
+                        )
+                    }
+                    cooldownUntilEpochSeconds = 0L
+                    logger.logEvent(
+                        "email_change_verify_success",
+                        RedactingAuthLogFilter.redact(
+                            "verified=${confirmedSession.user.emailVerified}",
+                            knownSecrets = listOf(cleanCode, confirmedSession.accessToken, confirmedSession.refreshToken)
+                        )
+                    )
+                    AuthResult.Success(confirmedSession.user)
+                }
+                is AuthResult.Failure -> {
+                    logger.logEvent(
+                        "email_change_verify_failure",
+                        RedactingAuthLogFilter.redact(
+                            "kind=${response.error.kind.name}",
+                            knownSecrets = listOf(cleanCode)
+                        )
+                    )
+                    response
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } finally {
+            verifyOtpMutex.unlock()
+        }
+    }
+
     override suspend fun signOut(): AuthResult<Unit> {
         sessionMutex.lock()
         return try {
