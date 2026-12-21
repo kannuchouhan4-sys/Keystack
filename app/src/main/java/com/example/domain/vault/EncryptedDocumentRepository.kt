@@ -61,6 +61,34 @@ sealed interface ProfileDeletionResult {
     data class Failure(val message: String) : ProfileDeletionResult
 }
 
+sealed interface DeletionRestoreOutcome {
+    data object NotNeeded : DeletionRestoreOutcome
+    data class Restored(val targetPath: String) : DeletionRestoreOutcome
+    data class SkippedTargetExists(val stagedPath: String, val targetPath: String) : DeletionRestoreOutcome
+    data class Failed(val stagedPath: String, val targetPath: String, val reason: String) : DeletionRestoreOutcome
+}
+
+/**
+ * Non-sensitive durable record identifying an unresolved interrupted deletion artifact.
+ * Never contains personal names, document names, emails, keys, PINs, or plaintext metadata.
+ */
+data class DeletionRecoveryEntry(
+    val kind: String,
+    val profileId: String,
+    val documentId: String? = null,
+    val stagedName: String,
+    val expectedOriginalName: String,
+    val status: String,
+    val detail: String,
+    val recordedAtMillis: Long = System.currentTimeMillis()
+)
+
+data class DeletionRecoveryReport(
+    val restoredProfiles: List<String> = emptyList(),
+    val restoredDocuments: List<String> = emptyList(),
+    val unresolvedEntries: List<DeletionRecoveryEntry> = emptyList()
+)
+
 /**
  * Repository contract for encrypted local document persistence and per-profile isolation.
  */
@@ -155,6 +183,9 @@ class EncryptedDocumentRepository(
     private val _recentActivity = MutableStateFlow<List<VaultActivityEntry>>(emptyList())
     override val recentActivity: StateFlow<List<VaultActivityEntry>> = _recentActivity.asStateFlow()
 
+    private val _pendingRecoveryIssues = MutableStateFlow<List<DeletionRecoveryEntry>>(emptyList())
+    val pendingRecoveryIssues: StateFlow<List<DeletionRecoveryEntry>> = _pendingRecoveryIssues.asStateFlow()
+
     override fun observeProfiles(): Flow<List<VaultProfileSummary>> =
         profileDao.observeProfiles().map { entities ->
             entities.map {
@@ -181,6 +212,7 @@ class EncryptedDocumentRepository(
         }
 
     override suspend fun ensureInitialized(defaultProfileLabel: String) = withContext(Dispatchers.IO) {
+        recoverInterruptedDeletions()
         cleanupOrphanedTempFiles()
         cleanupViewerCache()
         val existing = profileDao.getAllProfiles().firstOrNull()
@@ -331,34 +363,51 @@ class EncryptedDocumentRepository(
                 completedSteps += "Removed profile, documents, credentials, and backup records in database transaction"
             } catch (ce: CancellationException) {
                 withContext(NonCancellable) {
-                    restoreStagedDirectoryIfNeeded(stagedDir, profileDir)
+                    val outcome = restoreStagedDirectoryIfNeeded(stagedDir, profileDir)
+                    recordProfileRestoreOutcome(existing.profileId, stagedDir, profileDir, outcome)
                 }
                 throw ce
             } catch (e: Exception) {
                 // 6. Roll back staged directory when Room transaction fails.
                 if (stagedDir != null && stagedDir.exists()) {
-                    val restored = runCatching { fileRenamer(stagedDir, profileDir) }.getOrDefault(false) &&
-                        !stagedDir.exists() &&
-                        profileDir.exists()
-                    if (restored) {
-                        return@withContext ProfileDeletionResult.PartialFailure(
-                            profileId = existing.profileId,
-                            completedSteps = completedSteps,
-                            failedSteps = listOf("Database deletion transaction failed; staged encrypted files were restored"),
-                            message = "Database deletion failed (${e.message ?: "transaction error"}), so staged encrypted files were restored to their original location. Your profile record and keys remain intact.",
-                            orphanedEncryptedFilesRemain = false
-                        )
-                    } else {
-                        return@withContext ProfileDeletionResult.PartialFailure(
-                            profileId = existing.profileId,
-                            completedSteps = completedSteps,
-                            failedSteps = listOf(
-                                "Database deletion transaction failed",
-                                "Staged encrypted files could not be restored (${stagedDir.name})"
-                            ),
-                            message = "Database deletion failed and staged encrypted files could not be restored to their original location (${stagedDir.name}). Do not assume the profile is recoverable until staged files are restored.",
-                            orphanedEncryptedFilesRemain = true
-                        )
+                    when (val outcome = restoreStagedDirectoryIfNeeded(stagedDir, profileDir)) {
+                        is DeletionRestoreOutcome.Restored -> {
+                            removeRecoveryJournalEntry(stagedDir.name)
+                            return@withContext ProfileDeletionResult.PartialFailure(
+                                profileId = existing.profileId,
+                                completedSteps = completedSteps,
+                                failedSteps = listOf("Database deletion transaction failed; staged encrypted files were restored"),
+                                message = "Database deletion failed (${e.message ?: "transaction error"}), so staged encrypted files were restored to their original location. Your profile record and keys remain intact.",
+                                orphanedEncryptedFilesRemain = false
+                            )
+                        }
+                        is DeletionRestoreOutcome.SkippedTargetExists -> {
+                            recordProfileRestoreOutcome(existing.profileId, stagedDir, profileDir, outcome)
+                            return@withContext ProfileDeletionResult.PartialFailure(
+                                profileId = existing.profileId,
+                                completedSteps = completedSteps,
+                                failedSteps = listOf(
+                                    "Database deletion transaction failed",
+                                    "Staged directory could not overwrite existing profile directory (${stagedDir.name})"
+                                ),
+                                message = "Database deletion failed and staged encrypted files (${stagedDir.name}) were preserved without overwriting an existing profile directory. Manual inspection is required.",
+                                orphanedEncryptedFilesRemain = true
+                            )
+                        }
+                        is DeletionRestoreOutcome.Failed -> {
+                            recordProfileRestoreOutcome(existing.profileId, stagedDir, profileDir, outcome)
+                            return@withContext ProfileDeletionResult.PartialFailure(
+                                profileId = existing.profileId,
+                                completedSteps = completedSteps,
+                                failedSteps = listOf(
+                                    "Database deletion transaction failed",
+                                    "Staged encrypted files could not be restored (${stagedDir.name})"
+                                ),
+                                message = "Database deletion failed and staged encrypted files could not be restored to their original location (${stagedDir.name}). Do not assume the profile is recoverable until staged files are restored.",
+                                orphanedEncryptedFilesRemain = true
+                            )
+                        }
+                        DeletionRestoreOutcome.NotNeeded -> Unit
                     }
                 }
                 return@withContext ProfileDeletionResult.PartialFailure(
@@ -428,9 +477,105 @@ class EncryptedDocumentRepository(
             }
         }
 
-    private fun restoreStagedDirectoryIfNeeded(stagedDir: File?, originalDir: File) {
-        if (stagedDir != null && stagedDir.exists() && !originalDir.exists()) {
-            runCatching { fileRenamer(stagedDir, originalDir) }
+    internal fun restoreStagedDirectoryIfNeeded(stagedDir: File?, originalDir: File): DeletionRestoreOutcome =
+        restoreStagedEntry(stagedDir, originalDir)
+
+    private fun restoreStagedEntry(stagedFile: File?, targetFile: File): DeletionRestoreOutcome {
+        if (stagedFile == null || !stagedFile.exists()) {
+            return DeletionRestoreOutcome.NotNeeded
+        }
+        if (targetFile.exists()) {
+            return DeletionRestoreOutcome.SkippedTargetExists(
+                stagedPath = stagedFile.name,
+                targetPath = targetFile.name
+            )
+        }
+        val renameResult = runCatching { fileRenamer(stagedFile, targetFile) }
+        val renamed = renameResult.getOrDefault(false)
+        val verified = renamed && !stagedFile.exists() && targetFile.exists()
+        return if (verified) {
+            DeletionRestoreOutcome.Restored(targetPath = targetFile.name)
+        } else {
+            val reason = renameResult.exceptionOrNull()?.message
+                ?: when {
+                    !renamed -> "Rename returned false"
+                    stagedFile.exists() -> "Staged entry still exists after rename"
+                    else -> "Original target does not exist after rename"
+                }
+            DeletionRestoreOutcome.Failed(
+                stagedPath = stagedFile.name,
+                targetPath = targetFile.name,
+                reason = reason
+            )
+        }
+    }
+
+    private fun recordProfileRestoreOutcome(
+        profileId: String,
+        stagedDir: File?,
+        originalDir: File,
+        outcome: DeletionRestoreOutcome
+    ) {
+        if (stagedDir == null) return
+        when (outcome) {
+            is DeletionRestoreOutcome.Restored -> removeRecoveryJournalEntry(stagedDir.name)
+            is DeletionRestoreOutcome.SkippedTargetExists -> upsertRecoveryJournalEntry(
+                DeletionRecoveryEntry(
+                    kind = RECOVERY_KIND_PROFILE_STAGED,
+                    profileId = profileId,
+                    stagedName = stagedDir.name,
+                    expectedOriginalName = originalDir.name,
+                    status = RECOVERY_STATUS_NEEDS_INSPECTION,
+                    detail = "Rollback skipped because original profile directory already exists."
+                )
+            )
+            is DeletionRestoreOutcome.Failed -> upsertRecoveryJournalEntry(
+                DeletionRecoveryEntry(
+                    kind = RECOVERY_KIND_PROFILE_STAGED,
+                    profileId = profileId,
+                    stagedName = stagedDir.name,
+                    expectedOriginalName = originalDir.name,
+                    status = RECOVERY_STATUS_RESTORE_FAILED,
+                    detail = "Cancellation/error rollback failed: ${outcome.reason}"
+                )
+            )
+            DeletionRestoreOutcome.NotNeeded -> Unit
+        }
+    }
+
+    private fun recordDocumentRestoreOutcome(
+        profileId: String,
+        documentId: String,
+        tombstoneFile: File?,
+        originalFile: File,
+        outcome: DeletionRestoreOutcome
+    ) {
+        if (tombstoneFile == null) return
+        when (outcome) {
+            is DeletionRestoreOutcome.Restored -> removeRecoveryJournalEntry(tombstoneFile.name)
+            is DeletionRestoreOutcome.SkippedTargetExists -> upsertRecoveryJournalEntry(
+                DeletionRecoveryEntry(
+                    kind = RECOVERY_KIND_DOCUMENT_TOMBSTONE,
+                    profileId = profileId,
+                    documentId = documentId,
+                    stagedName = tombstoneFile.name,
+                    expectedOriginalName = originalFile.name,
+                    status = RECOVERY_STATUS_NEEDS_INSPECTION,
+                    detail = "Rollback skipped because original document file already exists."
+                )
+            )
+            is DeletionRestoreOutcome.Failed -> upsertRecoveryJournalEntry(
+                DeletionRecoveryEntry(
+                    kind = RECOVERY_KIND_DOCUMENT_TOMBSTONE,
+                    profileId = profileId,
+                    documentId = documentId,
+                    stagedName = tombstoneFile.name,
+                    expectedOriginalName = originalFile.name,
+                    status = RECOVERY_STATUS_RESTORE_FAILED,
+                    detail = "Document tombstone rollback failed: ${outcome.reason}"
+                )
+            )
+            DeletionRestoreOutcome.NotNeeded -> Unit
         }
     }
 
@@ -738,20 +883,23 @@ class EncryptedDocumentRepository(
                     }
                 } catch (ce: CancellationException) {
                     withContext(NonCancellable) {
-                        if (tombstoneFile != null && tombstoneFile.exists() && !originalFile.exists()) {
-                            runCatching { fileRenamer(tombstoneFile, originalFile) }
-                        }
+                        val outcome = restoreStagedEntry(tombstoneFile, originalFile)
+                        recordDocumentRestoreOutcome(profileId, documentId, tombstoneFile, originalFile, outcome)
                     }
                     throw ce
                 } catch (e: Exception) {
                     if (tombstoneFile != null && tombstoneFile.exists()) {
-                        val restored = runCatching { fileRenamer(tombstoneFile, originalFile) }.getOrDefault(false) &&
-                            !tombstoneFile.exists() &&
-                            originalFile.exists()
-                        val detail = if (restored) {
-                            "Database deletion failed; the original encrypted document file was restored."
-                        } else {
-                            "Database deletion failed and the staged encrypted file could not be restored (${tombstoneFile.name})."
+                        val outcome = restoreStagedEntry(tombstoneFile, originalFile)
+                        recordDocumentRestoreOutcome(profileId, documentId, tombstoneFile, originalFile, outcome)
+                        val detail = when (outcome) {
+                            is DeletionRestoreOutcome.Restored ->
+                                "Database deletion failed; the original encrypted document file was restored."
+                            is DeletionRestoreOutcome.SkippedTargetExists ->
+                                "Database deletion failed; tombstone (${tombstoneFile.name}) was preserved without overwriting an existing file."
+                            is DeletionRestoreOutcome.Failed ->
+                                "Database deletion failed and the staged encrypted file could not be restored (${tombstoneFile.name})."
+                            DeletionRestoreOutcome.NotNeeded ->
+                                "Database deletion failed; the document record remains intact."
                         }
                         return@withContext Result.failure(IOException(detail, e))
                     }
@@ -799,9 +947,231 @@ class EncryptedDocumentRepository(
     override fun cleanupOrphanedTempFiles() {
         runCatching {
             vaultRootDir.walkTopDown()
-                .filter { it.isFile && it.name.endsWith(".tmp") && !it.name.endsWith(TOMBSTONE_SUFFIX) }
+                .onEnter { dir -> !dir.name.startsWith(STAGED_PROFILE_PREFIX) }
+                .filter {
+                    it.isFile &&
+                        it.name.endsWith(".tmp") &&
+                        !it.name.endsWith(TOMBSTONE_SUFFIX) &&
+                        it.name != DELETION_RECOVERY_JOURNAL_NAME
+                }
                 .forEach { runCatching { it.delete() } }
         }
+    }
+
+    /**
+     * Conservatively recovers interrupted profile deletions and document tombstones on startup:
+     * - Restores a staged profile directory ONLY if its Room profile still exists, the mapping is
+     *   unambiguous (single matching profile AND single staged directory for that profile), and the
+     *   original profile directory is absent.
+     * - Never automatically deletes staged directories or tombstones based on age.
+     * - Never restores over an existing directory or file.
+     * - Leaves committed post-deletion orphans and ambiguous cases untouched and exposes them via
+     *   [DeletionRecoveryReport] and [pendingRecoveryIssues].
+     * - Never records sensitive profile names or document names.
+     */
+    suspend fun recoverInterruptedDeletions(): DeletionRecoveryReport = withContext(Dispatchers.IO) {
+        val restoredProfiles = mutableListOf<String>()
+        val restoredDocuments = mutableListOf<String>()
+        val unresolved = mutableListOf<DeletionRecoveryEntry>()
+
+        val journalEntries = readRecoveryJournal().associateBy { it.stagedName }
+        val profiles = profileDao.getAllProfiles()
+        val profilesBySanitizedFolder = profiles.groupBy { sanitizeProfileFolder(it.profileId) }
+        val profilesById = profiles.associateBy { it.profileId }
+
+        // 1. Inspect staged profile directories under vaultRootDir.
+        val stagedDirs = listOrphanedStagedDirectories()
+        val matchedProfileStagedDirs = mutableListOf<Pair<File, String>>()
+        for (dir in stagedDirs) {
+            val journalMatch = journalEntries[dir.name]?.takeIf { it.kind == RECOVERY_KIND_PROFILE_STAGED }
+            val parsedFolder = parseStagedProfileFolder(dir.name)
+            val resolvedProfileId = when {
+                journalMatch != null && profilesById.containsKey(journalMatch.profileId) -> journalMatch.profileId
+                journalMatch != null -> null // Committed or missing profile row -> never auto-restore/delete
+                parsedFolder != null -> {
+                    val candidates = profilesBySanitizedFolder[parsedFolder].orEmpty()
+                    if (candidates.size == 1) candidates.first().profileId else null
+                }
+                else -> null
+            }
+
+            if (resolvedProfileId == null) {
+                val isAmbiguous = parsedFolder != null && (profilesBySanitizedFolder[parsedFolder]?.size ?: 0) > 1
+                val status = if (isAmbiguous || parsedFolder == null) {
+                    RECOVERY_STATUS_NEEDS_INSPECTION
+                } else {
+                    RECOVERY_STATUS_ORPHANED_POST_COMMIT
+                }
+                val detail = when {
+                    isAmbiguous -> "Multiple profiles match staged folder name; left untouched for manual inspection."
+                    parsedFolder == null -> "Staged directory name could not be parsed unambiguously; left untouched."
+                    else -> "No matching Room profile exists (deletion may have committed); staged directory left untouched."
+                }
+                unresolved += DeletionRecoveryEntry(
+                    kind = RECOVERY_KIND_PROFILE_STAGED,
+                    profileId = journalMatch?.profileId ?: parsedFolder.orEmpty(),
+                    stagedName = dir.name,
+                    expectedOriginalName = journalMatch?.expectedOriginalName ?: parsedFolder.orEmpty(),
+                    status = status,
+                    detail = detail
+                )
+            } else {
+                matchedProfileStagedDirs += dir to resolvedProfileId
+            }
+        }
+
+        val stagedByProfileId = matchedProfileStagedDirs.groupBy({ it.second }, { it.first })
+        for ((profileId, dirsForProfile) in stagedByProfileId) {
+            val originalDir = profileStorageDir(profileId)
+            if (dirsForProfile.size > 1) {
+                dirsForProfile.forEach { dir ->
+                    unresolved += DeletionRecoveryEntry(
+                        kind = RECOVERY_KIND_PROFILE_STAGED,
+                        profileId = profileId,
+                        stagedName = dir.name,
+                        expectedOriginalName = originalDir.name,
+                        status = RECOVERY_STATUS_NEEDS_INSPECTION,
+                        detail = "Multiple staged directories map to the same profile; left untouched for manual inspection."
+                    )
+                }
+                continue
+            }
+            val dir = dirsForProfile.first()
+            when (val outcome = restoreStagedEntry(dir, originalDir)) {
+                is DeletionRestoreOutcome.Restored -> {
+                    removeRecoveryJournalEntry(dir.name)
+                    restoredProfiles += profileId
+                }
+                is DeletionRestoreOutcome.SkippedTargetExists -> {
+                    val entry = DeletionRecoveryEntry(
+                        kind = RECOVERY_KIND_PROFILE_STAGED,
+                        profileId = profileId,
+                        stagedName = dir.name,
+                        expectedOriginalName = originalDir.name,
+                        status = RECOVERY_STATUS_NEEDS_INSPECTION,
+                        detail = "Original profile directory already exists; staged directory left untouched."
+                    )
+                    upsertRecoveryJournalEntry(entry)
+                    unresolved += entry
+                }
+                is DeletionRestoreOutcome.Failed -> {
+                    val entry = DeletionRecoveryEntry(
+                        kind = RECOVERY_KIND_PROFILE_STAGED,
+                        profileId = profileId,
+                        stagedName = dir.name,
+                        expectedOriginalName = originalDir.name,
+                        status = RECOVERY_STATUS_RESTORE_FAILED,
+                        detail = "Startup recovery rename failed: ${outcome.reason}"
+                    )
+                    upsertRecoveryJournalEntry(entry)
+                    unresolved += entry
+                }
+                DeletionRestoreOutcome.NotNeeded -> Unit
+            }
+        }
+
+        // 2. Inspect document tombstones inside existing profile directories.
+        for (profile in profiles) {
+            val profileDir = profileStorageDir(profile.profileId)
+            if (!profileDir.exists()) continue
+            val tombstones = profileDir.listFiles()
+                ?.filter { it.isFile && it.name.endsWith(TOMBSTONE_SUFFIX) }
+                .orEmpty()
+            if (tombstones.isEmpty()) continue
+
+            val docsByFileName = documentDao.getDocumentsForProfile(profile.profileId)
+                .groupBy { it.encryptedFileName }
+
+            val mapped = mutableListOf<Pair<File, EncryptedDocumentEntity>>()
+            for (tombstone in tombstones) {
+                val journalMatch = journalEntries[tombstone.name]
+                    ?.takeIf { it.kind == RECOVERY_KIND_DOCUMENT_TOMBSTONE && it.profileId == profile.profileId }
+                val parsedOriginalName = parseTombstoneOriginalFileName(tombstone.name)
+                val expectedName = journalMatch?.expectedOriginalName ?: parsedOriginalName
+                val docCandidates = expectedName?.let { docsByFileName[it].orEmpty() }.orEmpty()
+                val singleDoc = docCandidates.singleOrNull()
+                    ?.takeIf { journalMatch?.documentId == null || journalMatch.documentId == it.documentId }
+
+                if (singleDoc == null) {
+                    val isAmbiguous = expectedName == null || docCandidates.size > 1
+                    unresolved += DeletionRecoveryEntry(
+                        kind = RECOVERY_KIND_DOCUMENT_TOMBSTONE,
+                        profileId = profile.profileId,
+                        documentId = journalMatch?.documentId,
+                        stagedName = tombstone.name,
+                        expectedOriginalName = expectedName.orEmpty(),
+                        status = if (isAmbiguous) RECOVERY_STATUS_NEEDS_INSPECTION else RECOVERY_STATUS_ORPHANED_POST_COMMIT,
+                        detail = if (isAmbiguous) {
+                            "Tombstone could not be unambiguously matched to a single document record; left untouched."
+                        } else {
+                            "No matching document record remains (deletion may have committed); tombstone left untouched."
+                        }
+                    )
+                } else {
+                    mapped += tombstone to singleDoc
+                }
+            }
+
+            val byDocId = mapped.groupBy({ it.second.documentId }, { it })
+            for ((docId, matches) in byDocId) {
+                if (matches.size > 1) {
+                    matches.forEach { (tombstone, doc) ->
+                        unresolved += DeletionRecoveryEntry(
+                            kind = RECOVERY_KIND_DOCUMENT_TOMBSTONE,
+                            profileId = profile.profileId,
+                            documentId = docId,
+                            stagedName = tombstone.name,
+                            expectedOriginalName = doc.encryptedFileName,
+                            status = RECOVERY_STATUS_NEEDS_INSPECTION,
+                            detail = "Multiple tombstones match the same document record; left untouched."
+                        )
+                    }
+                    continue
+                }
+                val (tombstone, doc) = matches.first()
+                val originalFile = File(profileDir, doc.encryptedFileName)
+                when (val outcome = restoreStagedEntry(tombstone, originalFile)) {
+                    is DeletionRestoreOutcome.Restored -> {
+                        removeRecoveryJournalEntry(tombstone.name)
+                        restoredDocuments += docId
+                    }
+                    is DeletionRestoreOutcome.SkippedTargetExists -> {
+                        val entry = DeletionRecoveryEntry(
+                            kind = RECOVERY_KIND_DOCUMENT_TOMBSTONE,
+                            profileId = profile.profileId,
+                            documentId = docId,
+                            stagedName = tombstone.name,
+                            expectedOriginalName = doc.encryptedFileName,
+                            status = RECOVERY_STATUS_NEEDS_INSPECTION,
+                            detail = "Original encrypted file already exists; tombstone left untouched."
+                        )
+                        upsertRecoveryJournalEntry(entry)
+                        unresolved += entry
+                    }
+                    is DeletionRestoreOutcome.Failed -> {
+                        val entry = DeletionRecoveryEntry(
+                            kind = RECOVERY_KIND_DOCUMENT_TOMBSTONE,
+                            profileId = profile.profileId,
+                            documentId = docId,
+                            stagedName = tombstone.name,
+                            expectedOriginalName = doc.encryptedFileName,
+                            status = RECOVERY_STATUS_RESTORE_FAILED,
+                            detail = "Startup tombstone recovery rename failed: ${outcome.reason}"
+                        )
+                        upsertRecoveryJournalEntry(entry)
+                        unresolved += entry
+                    }
+                    DeletionRestoreOutcome.NotNeeded -> Unit
+                }
+            }
+        }
+
+        _pendingRecoveryIssues.value = unresolved
+        DeletionRecoveryReport(
+            restoredProfiles = restoredProfiles,
+            restoredDocuments = restoredDocuments,
+            unresolvedEntries = unresolved
+        )
     }
 
     /**
@@ -812,6 +1182,95 @@ class EncryptedDocumentRepository(
         vaultRootDir.listFiles()
             ?.filter { it.isDirectory && it.name.startsWith(STAGED_PROFILE_PREFIX) }
             .orEmpty()
+
+    /**
+     * Lists unresolved document tombstones across existing profile directories.
+     */
+    fun listOrphanedDocumentTombstones(profileId: String): List<File> {
+        val dir = profileStorageDir(profileId)
+        if (!dir.exists()) return emptyList()
+        return dir.listFiles()
+            ?.filter { it.isFile && it.name.endsWith(TOMBSTONE_SUFFIX) }
+            .orEmpty()
+    }
+
+    fun readRecoveryJournal(): List<DeletionRecoveryEntry> {
+        val journalFile = File(vaultRootDir, DELETION_RECOVERY_JOURNAL_NAME)
+        if (!journalFile.exists()) return emptyList()
+        return runCatching {
+            val arr = org.json.JSONArray(journalFile.readText(StandardCharsets.UTF_8))
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val stagedName = obj.optString("stagedName").takeIf { it.isNotBlank() } ?: continue
+                    add(
+                        DeletionRecoveryEntry(
+                            kind = obj.optString("kind", ""),
+                            profileId = obj.optString("profileId", ""),
+                            documentId = obj.optString("documentId").takeIf { it.isNotBlank() },
+                            stagedName = stagedName,
+                            expectedOriginalName = obj.optString("expectedOriginalName", ""),
+                            status = obj.optString("status", RECOVERY_STATUS_NEEDS_INSPECTION),
+                            detail = obj.optString("detail", ""),
+                            recordedAtMillis = obj.optLong("recordedAtMillis", 0L)
+                        )
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun upsertRecoveryJournalEntry(entry: DeletionRecoveryEntry) {
+        val updated = readRecoveryJournal().filterNot { it.stagedName == entry.stagedName } + entry
+        writeRecoveryJournal(updated)
+        _pendingRecoveryIssues.value = updated
+    }
+
+    private fun removeRecoveryJournalEntry(stagedName: String) {
+        val existing = readRecoveryJournal()
+        val updated = existing.filterNot { it.stagedName == stagedName }
+        if (updated.size != existing.size) {
+            writeRecoveryJournal(updated)
+        }
+        _pendingRecoveryIssues.value = updated
+    }
+
+    private fun writeRecoveryJournal(entries: List<DeletionRecoveryEntry>) {
+        runCatching {
+            if (!vaultRootDir.exists() && !vaultRootDir.mkdirs()) return@runCatching
+            val journalFile = File(vaultRootDir, DELETION_RECOVERY_JOURNAL_NAME)
+            if (entries.isEmpty()) {
+                if (journalFile.exists()) journalFile.delete()
+                return@runCatching
+            }
+            val arr = org.json.JSONArray()
+            entries.forEach { e ->
+                arr.put(
+                    JSONObject()
+                        .put("kind", e.kind)
+                        .put("profileId", e.profileId)
+                        .put("documentId", e.documentId ?: "")
+                        .put("stagedName", e.stagedName)
+                        .put("expectedOriginalName", e.expectedOriginalName)
+                        .put("status", e.status)
+                        .put("detail", e.detail)
+                        .put("recordedAtMillis", e.recordedAtMillis)
+                )
+            }
+            val tmpFile = File(vaultRootDir, "${DELETION_RECOVERY_JOURNAL_NAME}.write.tmp")
+            tmpFile.writeText(arr.toString(), StandardCharsets.UTF_8)
+            if (!tmpFile.renameTo(journalFile)) {
+                journalFile.writeText(arr.toString(), StandardCharsets.UTF_8)
+                tmpFile.delete()
+            }
+        }
+    }
+
+    private fun parseStagedProfileFolder(dirName: String): String? =
+        STAGED_PROFILE_REGEX.matchEntire(dirName)?.groupValues?.getOrNull(1)
+
+    private fun parseTombstoneOriginalFileName(fileName: String): String? =
+        TOMBSTONE_FILE_REGEX.matchEntire(fileName)?.groupValues?.getOrNull(1)
 
     private suspend fun decryptEntitySafely(entity: EncryptedDocumentEntity): VaultDocument {
         return try {
@@ -911,6 +1370,19 @@ class EncryptedDocumentRepository(
         const val VIEWER_CACHE_DIR = "secure_viewer_cache"
         const val STAGED_PROFILE_PREFIX = ".deleting_"
         const val TOMBSTONE_SUFFIX = ".del.tmp"
+        const val DELETION_RECOVERY_JOURNAL_NAME = ".deletion_recovery_journal.json"
+        const val RECOVERY_KIND_PROFILE_STAGED = "profile_staged"
+        const val RECOVERY_KIND_DOCUMENT_TOMBSTONE = "document_tombstone"
+        const val RECOVERY_STATUS_RESTORE_FAILED = "RESTORE_FAILED"
+        const val RECOVERY_STATUS_NEEDS_INSPECTION = "NEEDS_MANUAL_INSPECTION"
+        const val RECOVERY_STATUS_ORPHANED_POST_COMMIT = "ORPHANED_POST_COMMIT"
+
+        private val STAGED_PROFILE_REGEX = Regex(
+            """^\.deleting_(.+)_([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"""
+        )
+        private val TOMBSTONE_FILE_REGEX = Regex(
+            """^\.(.+)\.([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.del\.tmp$"""
+        )
 
         fun createDefault(
             context: Context,
