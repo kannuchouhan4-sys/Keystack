@@ -23,6 +23,7 @@ import com.example.backup.DriveConnectionState
 import com.example.backup.DriveNetworkException
 import com.example.backup.DriveUnauthorizedException
 import com.example.backup.EncryptedBackupRepository
+import com.example.backup.RestoreJournalEntry
 import com.example.domain.auth.ProfileSecurityMethod
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -39,6 +40,7 @@ data class BackupUiState(
     val backups: List<BackupVersionSummary> = emptyList(),
     val isLoadingBackups: Boolean = false,
     val pendingConsentIntent: PendingIntent? = null,
+    val restoreRecoveryIssues: List<RestoreJournalEntry> = emptyList(),
     val bannerMessage: String? = null,
     val errorMessage: String? = null
 )
@@ -61,6 +63,21 @@ class BackupViewModel(
         viewModelScope.launch {
             preferencesStore.preferencesFlow.collect { prefs ->
                 _uiState.update { it.copy(preferences = prefs) }
+            }
+        }
+        viewModelScope.launch {
+            backupRepository.pendingRestoreIssues.collect { issues ->
+                _uiState.update { current ->
+                    val blocking = issues.firstOrNull { it.detail != null }
+                    current.copy(
+                        restoreRecoveryIssues = issues,
+                        errorMessage = if (current.errorMessage == null && blocking != null) {
+                            blocking.detail
+                        } else {
+                            current.errorMessage
+                        }
+                    )
+                }
             }
         }
         // Reflect existing in-memory session if already authorized during this app run.

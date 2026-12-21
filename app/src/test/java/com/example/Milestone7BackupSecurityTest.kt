@@ -161,6 +161,9 @@ class Milestone7BackupSecurityTest {
             nowMillis = { clockMillis.getAndAdd(1_000L) },
             transactionRunner = transactionInterceptor ?: { block ->
                 db.runInTransaction { runBlocking { block() } }
+            },
+            restoreFileOps = object : com.example.backup.RestoreFileOps by com.example.backup.DefaultRestoreFileOps {
+                override fun syncDirectory(directory: File) = Unit
             }
         )
         val stack = LocalVaultStack(db, hwCipher, keyManager, authRepo, docRepo, credRepo, backupRepo, vaultDir)
@@ -518,7 +521,10 @@ class Milestone7BackupSecurityTest {
             authProvider = fakeAuth,
             preferencesStore = prefsStore,
             kdfIterations = ProfileKeyEnvelopes.MIN_ACCEPTED_PBKDF2_ITERATIONS,
-            transactionRunner = { throw IllegalStateException("Simulated SQLite failure") }
+            transactionRunner = { throw IllegalStateException("Simulated SQLite failure") },
+            restoreFileOps = object : com.example.backup.RestoreFileOps by com.example.backup.DefaultRestoreFileOps {
+                override fun syncDirectory(directory: File) = Unit
+            }
         )
 
         val result = failingRepo.restoreBackup(

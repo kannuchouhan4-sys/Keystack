@@ -184,7 +184,8 @@ class EncryptedDocumentRepository(
         } else {
             block()
         }
-    }
+    },
+    private val onRecoverInterruptedRestores: (suspend () -> Unit)? = null
 ) : DocumentRepository {
 
     private val _activeProfileId = MutableStateFlow(ProfileKeyManager.DEFAULT_PROFILE_ID)
@@ -225,6 +226,7 @@ class EncryptedDocumentRepository(
         }
 
     override suspend fun ensureInitialized(defaultProfileLabel: String) = withContext(Dispatchers.IO) {
+        onRecoverInterruptedRestores?.invoke()
         recoverInterruptedDeletions()
         cleanupOrphanedTempFiles()
         cleanupViewerCache()
@@ -1022,12 +1024,16 @@ class EncryptedDocumentRepository(
     override fun cleanupOrphanedTempFiles() {
         runCatching {
             vaultRootDir.walkTopDown()
-                .onEnter { dir -> !dir.name.startsWith(STAGED_PROFILE_PREFIX) }
+                .onEnter { dir ->
+                    !dir.name.startsWith(STAGED_PROFILE_PREFIX) &&
+                        !dir.name.startsWith(RESTORING_DIR_PREFIX)
+                }
                 .filter {
                     it.isFile &&
                         it.name.endsWith(".tmp") &&
                         !it.name.endsWith(TOMBSTONE_SUFFIX) &&
-                        it.name != DELETION_RECOVERY_JOURNAL_NAME
+                        it.name != DELETION_RECOVERY_JOURNAL_NAME &&
+                        !it.name.startsWith(RESTORE_RECOVERY_JOURNAL_PREFIX)
                 }
                 .forEach { runCatching { it.delete() } }
         }
@@ -1667,6 +1673,8 @@ class EncryptedDocumentRepository(
         const val RECOVERY_STATUS_NEEDS_INSPECTION = "NEEDS_MANUAL_INSPECTION"
         const val RECOVERY_STATUS_ORPHANED_POST_COMMIT = "ORPHANED_POST_COMMIT"
         const val RECOVERY_STATUS_DURABILITY_UNCERTAIN = "DURABILITY_UNCERTAIN"
+        private const val RESTORING_DIR_PREFIX = ".restoring_"
+        private const val RESTORE_RECOVERY_JOURNAL_PREFIX = ".restore_recovery_journal"
 
         private val STAGED_PROFILE_REGEX = Regex(
             """^\.deleting_(.+)_([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"""

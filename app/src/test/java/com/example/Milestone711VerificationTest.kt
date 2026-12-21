@@ -461,7 +461,10 @@ class Milestone711VerificationTest {
             kdfIterations = ProfileKeyEnvelopes.MIN_ACCEPTED_PBKDF2_ITERATIONS,
             nowMillis = { clockMillis.getAndAdd(1_000L) },
             transactionRunner = { block -> db.runInTransaction { runBlocking { block() } } },
-            backupStateDao = db.backupStateDao()
+            backupStateDao = db.backupStateDao(),
+            restoreFileOps = object : com.example.backup.RestoreFileOps by com.example.backup.DefaultRestoreFileOps {
+                override fun syncDirectory(directory: File) = Unit
+            }
         )
         val s = VaultStack(db, keyManager, authRepo, docRepo, credRepo, stateRepo, backupRepo)
         if (::stack.isInitialized) extraStacks += s

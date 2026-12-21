@@ -392,7 +392,18 @@ class BackupWorker(
             }
         }
 
-        // 4. Execute verified encrypted backup (includes cleanup of any prior interrupted uploads).
+        // 4. Recover any interrupted restore before checking whether backup is safe to execute.
+        deps.backupRepository.recoverInterruptedRestores()
+        if (deps.backupRepository.hasBlockingRestoreRecovery(profileId)) {
+            return handleTransientOrTerminalFailure(
+                profileId = profileId,
+                category = BackupErrorCategory.INTEGRITY,
+                message = "An interrupted restore requires recovery before running a backup.",
+                allowRetry = false
+            )
+        }
+
+        // 5. Execute verified encrypted backup (includes cleanup of any prior interrupted uploads).
         deps.stateRepository.markRunning(profileId)
         val result = deps.backupRepository.performBackup(profileId)
 
