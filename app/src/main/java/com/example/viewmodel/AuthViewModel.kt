@@ -408,15 +408,28 @@ class AuthViewModel(
             otpRequestJob?.cancel()
             otpVerifyJob?.cancel()
             try {
-                authRepository.signOut()
-                _uiState.update {
-                    AuthUiState(
-                        isConfigured = authRepository.isConfigured,
-                        sessionState = AccountSessionState.SignedOut,
-                        otpExpiryMinutesHint = otpExpiryMinutesHint
-                    )
+                when (val result = authRepository.signOut()) {
+                    is AuthResult.Success -> {
+                        _uiState.update {
+                            AuthUiState(
+                                isConfigured = authRepository.isConfigured,
+                                sessionState = AccountSessionState.SignedOut,
+                                otpExpiryMinutesHint = otpExpiryMinutesHint
+                            )
+                        }
+                        onSignedOut()
+                    }
+                    is AuthResult.Failure -> {
+                        _uiState.update {
+                            it.copy(
+                                signOutLoading = false,
+                                otpCode = "",
+                                sessionState = AccountSessionState.SignOutFailed(result.error.message),
+                                networkNotice = result.error.message
+                            )
+                        }
+                    }
                 }
-                onSignedOut()
             } catch (ce: CancellationException) {
                 throw ce
             }

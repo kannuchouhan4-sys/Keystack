@@ -93,6 +93,7 @@ sealed interface AccountSessionState {
         val statusNotice: String? = null
     ) : AccountSessionState
     data class SessionExpired(val message: String) : AccountSessionState
+    data class SignOutFailed(val message: String) : AccountSessionState
 }
 
 /**

@@ -443,6 +443,7 @@ fun ProfileScreen(
                     val accountTitle = when (accountSessionState) {
                         is AccountSessionState.Authenticated -> accountSessionState.user.email
                         is AccountSessionState.SessionExpired -> "Account session expired"
+                        is AccountSessionState.SignOutFailed -> "Sign-out incomplete"
                         AccountSessionState.Restoring -> "Checking account session..."
                         AccountSessionState.SignedOut -> "Not signed in to an account"
                     }
@@ -453,6 +454,7 @@ fun ProfileScreen(
                             else -> "Email verification pending · Separate from vault keys"
                         }
                         is AccountSessionState.SessionExpired -> accountSessionState.message
+                        is AccountSessionState.SignOutFailed -> accountSessionState.message
                         AccountSessionState.Restoring -> "Restoring encrypted account session"
                         AccountSessionState.SignedOut -> "Sign in with email OTP without affecting local encryption"
                     }
@@ -465,7 +467,9 @@ fun ProfileScreen(
                             title = accountTitle,
                             subtitle = accountSubtitle,
                             onClick = {
-                                if (accountSessionState is AccountSessionState.Authenticated) {
+                                if (accountSessionState is AccountSessionState.Authenticated ||
+                                    accountSessionState is AccountSessionState.SignOutFailed
+                                ) {
                                     showSignOutAccountDialog = true
                                 } else {
                                     onAccountSignInClick()

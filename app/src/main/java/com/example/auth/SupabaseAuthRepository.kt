@@ -375,12 +375,43 @@ class SupabaseAuthRepository(
         sessionMutex.lock()
         return try {
             val token = inMemorySession?.accessToken
-            // Always clear local session even if the remote revoke call fails offline.
-            clearSessionInternal()
+            // Always clear in-memory session state immediately.
+            inMemorySession = null
+            cooldownUntilEpochSeconds = 0L
+
+            val clearFailure = try {
+                sessionStore.clear()
+                null
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                e
+            }
+
+            if (clearFailure != null) {
+                val message = "Your active session was closed in memory, but the saved session file could not be removed. Please try signing out again."
+                sessionState = AccountSessionState.SignOutFailed(message)
+                logger.logEvent("sign_out_storage_failure", "local_cleared=false")
+                return AuthResult.Failure(
+                    AuthError(
+                        kind = AuthErrorKind.STORAGE_ERROR,
+                        message = message
+                    )
+                )
+            }
+
             sessionState = AccountSessionState.SignedOut
             logger.logEvent("sign_out", "local_cleared=true")
+
+            // Remote revocation is best-effort and must never swallow CancellationException.
             if (!token.isNullOrBlank() && config.isConfigured) {
-                runCatching { apiClient.signOut(token) }
+                try {
+                    apiClient.signOut(token)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
+                    logger.logEvent("sign_out_remote_failed", "local_cleared=true")
+                }
             }
             AuthResult.Success(Unit)
         } catch (ce: CancellationException) {
