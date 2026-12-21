@@ -507,15 +507,22 @@ class Milestone912RecoveryJournalTest {
         assertEquals(listOf(item.stagedName), repo.pendingRecoveryIssues.value.map { it.stagedName })
     }
 
-    // 14. Failed dir sync on deletion creates warning; subsequent successful deletion + sync clears it
+    // 14. Failed dir sync on deletion creates warning; retrying removal WITHOUT recreating journal syncs and clears warning
     @Test
     fun test14_successfulDeletionRetry_clearsDurabilityWarning() {
         val repo = buildRepo()
         val item = entry(".deleting_retry_delete_${UUID.randomUUID()}")
         assertTrue(repo.upsertRecoveryJournalEntry(item).isSuccess)
+        assertTrue(journalFile().exists())
 
         failDirectorySync.set(true)
         assertTrue(repo.removeRecoveryJournalEntry(item.stagedName).isFailure)
+        assertFalse("Journal file should already be absent after deletion", journalFile().exists())
+        assertEquals(
+            "pendingRecoveryIssues must stay unchanged while durability is uncertain",
+            listOf(item.stagedName),
+            repo.pendingRecoveryIssues.value.map { it.stagedName }
+        )
         assertTrue(
             repo.inMemoryRecoveryWarnings.value.any {
                 it.kind == EncryptedDocumentRepository.RECOVERY_KIND_JOURNAL &&
@@ -523,21 +530,19 @@ class Milestone912RecoveryJournalTest {
             }
         )
 
-        // Recreate via direct file write with valid content so removal exercises deletion + dir sync directly
-        // without clearing the warning during an intermediate upsert.
-        journalFile().writeText(
-            """[{"kind":"${item.kind}","profileId":"${item.profileId}","stagedName":"${item.stagedName}","expectedOriginalName":"${item.expectedOriginalName}","status":"${item.status}","detail":"retry"}]""",
-            StandardCharsets.UTF_8
-        )
-
+        // Retry removal WITHOUT recreating the journal file.
+        operationSequence.clear()
+        syncedDirectories.clear()
         failDirectorySync.set(false)
         assertTrue(repo.removeRecoveryJournalEntry(item.stagedName).isSuccess)
+        assertEquals("Retry must re-run parent directory sync", listOf("dir_sync"), operationSequence)
+        assertEquals(listOf(vaultRootDir), syncedDirectories)
         assertTrue(
-            "Successful deletion + dir sync must clear stale DURABILITY_UNCERTAIN warning",
+            "Successful deletion retry + dir sync must clear stale DURABILITY_UNCERTAIN warning",
             repo.inMemoryRecoveryWarnings.value.isEmpty()
         )
-        assertTrue(repo.pendingRecoveryIssues.value.isEmpty())
-        assertFalse(journalFile().exists())
+        assertTrue("pendingRecoveryIssues must become empty once sync succeeds", repo.pendingRecoveryIssues.value.isEmpty())
+        assertFalse("Journal file must remain absent", journalFile().exists())
     }
 
     // 15. Failed retry (move or sync) and cancellation do NOT clear the DURABILITY_UNCERTAIN warning
@@ -630,21 +635,77 @@ class Milestone912RecoveryJournalTest {
         assertEquals(1, repo.inMemoryRecoveryWarnings.value.size)
         assertEquals(unrelated, repo.inMemoryRecoveryWarnings.value.single())
 
-        // Repeat with deletion: trigger durability warning, then succeed deletion + dir sync.
+        // Repeat with deletion: trigger durability warning, then retry removal without recreating the journal.
         failDirectorySync.set(true)
         assertTrue(repo.removeRecoveryJournalEntry(item.stagedName).isFailure)
+        assertFalse(journalFile().exists())
         assertEquals(2, repo.inMemoryRecoveryWarnings.value.size)
 
-        journalFile().writeText(
-            """[{"kind":"${item.kind}","profileId":"${item.profileId}","stagedName":"${item.stagedName}","expectedOriginalName":"${item.expectedOriginalName}","status":"${item.status}","detail":"retry"}]""",
-            StandardCharsets.UTF_8
-        )
         failDirectorySync.set(false)
         assertTrue(repo.removeRecoveryJournalEntry(item.stagedName).isSuccess)
+        assertFalse(journalFile().exists())
         assertEquals(
             "Unrelated profile recovery warning must remain untouched",
             listOf(unrelated),
             repo.inMemoryRecoveryWarnings.value
+        )
+    }
+
+    // 17. Repeated sync failure and cancellation on deletion retry preserve warning & pending state; normal no-op skips sync
+    @Test
+    fun test17_deletionRetrySyncFailureAndCancellation_preserveWarningAndPendingState() {
+        val repo = buildRepo()
+
+        // Normal no-op when no warning exists must succeed without calling directory sync.
+        operationSequence.clear()
+        assertTrue(repo.removeRecoveryJournalEntry(".deleting_nonexistent_${UUID.randomUUID()}").isSuccess)
+        assertTrue("Normal no-op must not trigger directory sync", operationSequence.isEmpty())
+
+        val item = entry(".deleting_retry_fail_cancel_${UUID.randomUUID()}")
+        assertTrue(repo.upsertRecoveryJournalEntry(item).isSuccess)
+
+        failDirectorySync.set(true)
+        assertTrue(repo.removeRecoveryJournalEntry(item.stagedName).isFailure)
+        assertFalse(journalFile().exists())
+        assertEquals(listOf(item.stagedName), repo.pendingRecoveryIssues.value.map { it.stagedName })
+        assertTrue(
+            repo.inMemoryRecoveryWarnings.value.any {
+                it.status == EncryptedDocumentRepository.RECOVERY_STATUS_DURABILITY_UNCERTAIN
+            }
+        )
+
+        // Repeated directory sync failure on retry must fail, keep warning, and preserve pending state.
+        operationSequence.clear()
+        val repeatFail = repo.removeRecoveryJournalEntry(item.stagedName)
+        assertTrue(repeatFail.isFailure)
+        assertTrue(repeatFail.exceptionOrNull() is IOException)
+        assertEquals(listOf("dir_sync"), operationSequence)
+        assertFalse(journalFile().exists())
+        assertEquals(listOf(item.stagedName), repo.pendingRecoveryIssues.value.map { it.stagedName })
+        assertTrue(
+            repo.inMemoryRecoveryWarnings.value.any {
+                it.status == EncryptedDocumentRepository.RECOVERY_STATUS_DURABILITY_UNCERTAIN
+            }
+        )
+
+        // Cancellation on retry must propagate unchanged, keep warning, and preserve pending state.
+        failDirectorySync.set(false)
+        cancelDirectorySync.set(true)
+        var cancelled: CancellationException? = null
+        try {
+            repo.removeRecoveryJournalEntry(item.stagedName)
+            fail("Expected CancellationException to propagate on deletion sync retry")
+        } catch (ce: CancellationException) {
+            cancelled = ce
+        }
+        assertNotNull(cancelled)
+        assertEquals("Simulated cancellation during parent directory sync", cancelled?.message)
+        assertFalse(journalFile().exists())
+        assertEquals(listOf(item.stagedName), repo.pendingRecoveryIssues.value.map { it.stagedName })
+        assertTrue(
+            repo.inMemoryRecoveryWarnings.value.any {
+                it.status == EncryptedDocumentRepository.RECOVERY_STATUS_DURABILITY_UNCERTAIN
+            }
         )
     }
 }

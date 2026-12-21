@@ -1401,6 +1401,18 @@ class EncryptedDocumentRepository(
         val existing = existingResult.getOrThrow()
         val updated = existing.filterNot { it.stagedName == stagedName }
         if (updated.size == existing.size) {
+            val journalFile = File(vaultRootDir, DELETION_RECOVERY_JOURNAL_NAME)
+            if (hasJournalDurabilityWarning() && !journalFile.exists()) {
+                return runCatching {
+                    syncParentDirectoryAfterMutation(
+                        operation = "deletion",
+                        directory = vaultRootDir
+                    )
+                    _pendingRecoveryIssues.value = updated
+                }.onFailure { err ->
+                    if (err is CancellationException) throw err
+                }
+            }
             return Result.success(Unit)
         }
         return runCatching {
@@ -1504,6 +1516,13 @@ class EncryptedDocumentRepository(
             )
         }
     }
+
+    private fun hasJournalDurabilityWarning(): Boolean =
+        _inMemoryRecoveryWarnings.value.any {
+            it.kind == RECOVERY_KIND_JOURNAL &&
+                it.stagedName == DELETION_RECOVERY_JOURNAL_NAME &&
+                it.status == RECOVERY_STATUS_DURABILITY_UNCERTAIN
+        }
 
     private fun clearJournalDurabilityWarning() {
         _inMemoryRecoveryWarnings.update { list ->
