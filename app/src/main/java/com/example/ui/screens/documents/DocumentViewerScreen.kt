@@ -362,8 +362,8 @@ private fun PdfDocumentViewerContent(file: File) {
             pfd = descriptor
             renderer = pdfRenderer
             pageCount = pdfRenderer.pageCount
-        } catch (e: Exception) {
-            pdfError = e.message ?: "Unable to render this PDF document."
+        } catch (_: Exception) {
+            pdfError = "Unable to render this PDF document. The file may be password-protected, damaged, or unsupported."
         }
         onDispose {
             runCatching { renderer?.close() }

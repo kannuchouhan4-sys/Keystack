@@ -430,27 +430,31 @@ object ProfileKeyEnvelopes {
     ): ByteArray {
         val recoveryBytes = decodeRecoveryKeyOrNull(userRecoveryInput)
             ?: throw VaultCryptoException("Invalid recovery key format. Enter the 52-character recovery key.")
-        val json = try {
-            JSONObject(envelopeJson)
-        } catch (e: Exception) {
+        val version: Int
+        val wrappingKey: ByteArray
+        val nonce: ByteArray
+        val ciphertext: ByteArray
+        try {
+            val json = try {
+                JSONObject(envelopeJson)
+            } catch (e: Exception) {
+                throw VaultCryptoException("Recovery envelope is corrupted.", e)
+            }
+            version = json.optInt("ver", -1)
+            if (version != ENVELOPE_VERSION || json.optString("alg") != KDF_HKDF_SHA256) {
+                throw VaultCryptoException("Unsupported recovery envelope version.")
+            }
+            val salt = decodeField(json, "saltB64")
+            nonce = decodeField(json, "nonceB64")
+            ciphertext = decodeField(json, "ctB64")
+            if (salt.size < 12 || nonce.size != NONCE_LENGTH_BYTES || ciphertext.size <= GCM_TAG_BITS / 8) {
+                throw VaultCryptoException("Recovery envelope metadata is invalid.")
+            }
+            val info = "keystack:recovery-wrap:v$version:$profileId".toByteArray(StandardCharsets.UTF_8)
+            wrappingKey = hkdfSha256(recoveryBytes, salt, info, KEY_LENGTH_BYTES)
+        } finally {
             recoveryBytes.fill(0)
-            throw VaultCryptoException("Recovery envelope is corrupted.", e)
         }
-        val version = json.optInt("ver", -1)
-        if (version != ENVELOPE_VERSION || json.optString("alg") != KDF_HKDF_SHA256) {
-            recoveryBytes.fill(0)
-            throw VaultCryptoException("Unsupported recovery envelope version.")
-        }
-        val salt = decodeField(json, "saltB64")
-        val nonce = decodeField(json, "nonceB64")
-        val ciphertext = decodeField(json, "ctB64")
-        if (salt.size < 12 || nonce.size != NONCE_LENGTH_BYTES || ciphertext.size <= GCM_TAG_BITS / 8) {
-            recoveryBytes.fill(0)
-            throw VaultCryptoException("Recovery envelope metadata is invalid.")
-        }
-
-        val info = "keystack:recovery-wrap:v$version:$profileId".toByteArray(StandardCharsets.UTF_8)
-        val wrappingKey = hkdfSha256(recoveryBytes, salt, info, KEY_LENGTH_BYTES)
         return try {
             val cipher = Cipher.getInstance(AES_GCM)
             cipher.init(

@@ -512,7 +512,7 @@ fun VaultQuickAddSheet(
             QuickAddOptionRow(
                 icon = Icons.Outlined.CreditCard,
                 title = "Add Credential",
-                subtitle = "UI preview for bank accounts, cards, and UPI",
+                subtitle = "Save encrypted bank accounts, cards, and UPI details",
                 onClick = {
                     onDismiss()
                     onAddCredential()

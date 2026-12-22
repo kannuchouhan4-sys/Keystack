@@ -89,7 +89,9 @@ class KeyStackUiTest {
             documentDao = db.documentDao(),
             keyManager = keyManager,
             vaultRootDir = File(root, "encrypted_vault"),
-            viewerCacheDir = File(root, "secure_viewer_cache")
+            viewerCacheDir = File(root, "secure_viewer_cache"),
+            onDeleteBiometricKey = { com.example.security.BiometricKeyDeletionResult.AlreadyAbsent },
+            journalDirectorySyncer = {}
         )
         val credRepo = EncryptedCredentialRepository(
             credentialDao = db.credentialDao(),

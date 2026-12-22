@@ -52,7 +52,14 @@ data class RestoreJournalEntry(
     val expectedOldFiles: List<RestoreExpectedFile> = emptyList(),
     val updatedAtMillis: Long = 0L,
     val detail: String? = null,
-    val durabilityUncertain: Boolean = false
+    val durabilityUncertain: Boolean = false,
+    val expectedOldDocFileNames: List<String>? = null,
+    val expectedNewDocFileNames: List<String>? = null,
+    val expectedOldCredCount: Int? = null,
+    val expectedNewCredCount: Int? = null,
+    val expectedOldProfileLastActiveMillis: Long? = null,
+    val expectedNewProfileLastActiveMillis: Long? = null,
+    val pendingTerminalState: RestoreJournalState? = null
 )
 
 data class RestoreRecoveryReport(
@@ -137,6 +144,17 @@ internal object RestoreJournalCodec {
                     if (!entry.detail.isNullOrBlank()) {
                         put("detail", entry.detail)
                     }
+                    entry.expectedOldDocFileNames?.let { list ->
+                        put("expectedOldDocFileNames", JSONArray(list))
+                    }
+                    entry.expectedNewDocFileNames?.let { list ->
+                        put("expectedNewDocFileNames", JSONArray(list))
+                    }
+                    entry.expectedOldCredCount?.let { put("expectedOldCredCount", it) }
+                    entry.expectedNewCredCount?.let { put("expectedNewCredCount", it) }
+                    entry.expectedOldProfileLastActiveMillis?.let { put("expectedOldProfileLastActiveMillis", it) }
+                    entry.expectedNewProfileLastActiveMillis?.let { put("expectedNewProfileLastActiveMillis", it) }
+                    entry.pendingTerminalState?.let { put("pendingTerminalState", it.name) }
                 }
             )
         }
@@ -171,9 +189,27 @@ internal object RestoreJournalCodec {
                         expectedNewFiles = parseFiles(obj.optJSONArray("expectedNewFiles")),
                         expectedOldFiles = parseFiles(obj.optJSONArray("expectedOldFiles")),
                         updatedAtMillis = obj.optLong("updatedAtMillis", 0L),
-                        detail = obj.optString("detail", "").ifBlank { null }
+                        detail = obj.optString("detail", "").ifBlank { null },
+                        expectedOldDocFileNames = parseStringList(obj.optJSONArray("expectedOldDocFileNames")),
+                        expectedNewDocFileNames = parseStringList(obj.optJSONArray("expectedNewDocFileNames")),
+                        expectedOldCredCount = if (obj.has("expectedOldCredCount") && !obj.isNull("expectedOldCredCount")) obj.getInt("expectedOldCredCount") else null,
+                        expectedNewCredCount = if (obj.has("expectedNewCredCount") && !obj.isNull("expectedNewCredCount")) obj.getInt("expectedNewCredCount") else null,
+                        expectedOldProfileLastActiveMillis = if (obj.has("expectedOldProfileLastActiveMillis") && !obj.isNull("expectedOldProfileLastActiveMillis")) obj.getLong("expectedOldProfileLastActiveMillis") else null,
+                        expectedNewProfileLastActiveMillis = if (obj.has("expectedNewProfileLastActiveMillis") && !obj.isNull("expectedNewProfileLastActiveMillis")) obj.getLong("expectedNewProfileLastActiveMillis") else null,
+                        pendingTerminalState = obj.optString("pendingTerminalState", "")
+                            .ifBlank { null }
+                            ?.let { RestoreJournalState.fromStorageKey(it) }
                     )
                 )
+            }
+        }
+    }
+
+    private fun parseStringList(arr: JSONArray?): List<String>? {
+        if (arr == null) return null
+        return buildList {
+            for (i in 0 until arr.length()) {
+                add(arr.getString(i))
             }
         }
     }
@@ -381,7 +417,8 @@ internal object RestoreDirectoryVerifier {
         source: File,
         target: File,
         expected: List<RestoreExpectedFile>,
-        fileOps: RestoreFileOps
+        fileOps: RestoreFileOps,
+        preserveTargetIfVerifiedOnSyncError: Boolean = false
     ): Result<Unit> {
         if (!isStrictlyInside(vaultRootDir, target)) {
             return Result.failure(IOException("Target copy path escapes vault root directory."))
@@ -392,6 +429,7 @@ internal object RestoreDirectoryVerifier {
         if (!verifyDirectoryMatchesSnapshot(source, expected)) {
             return Result.failure(IOException("Source directory failed integrity verification before copy."))
         }
+        var targetVerified = false
         return try {
             if (!target.mkdirs()) {
                 throw IOException("Unable to create target directory: ${target.name}")
@@ -414,13 +452,15 @@ internal object RestoreDirectoryVerifier {
             if (!verifyDirectoryMatchesSnapshot(target, expected)) {
                 throw IOException("Destination directory failed post-copy snapshot verification.")
             }
+            targetVerified = true
             fileOps.syncDirectory(target)
             fileOps.syncDirectory(vaultRootDir)
             Result.success(Unit)
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Exception) {
-            if (isStrictlyInside(vaultRootDir, target) && target.exists()) {
+            val keepTarget = targetVerified && preserveTargetIfVerifiedOnSyncError
+            if (!keepTarget && isStrictlyInside(vaultRootDir, target) && target.exists()) {
                 runCatching { fileOps.deleteRecursively(target) }
             }
             Result.failure(e)
@@ -466,7 +506,8 @@ internal object RestoreDirectoryVerifier {
                 fileOps.syncDirectory(vaultRootDir)
             }
 
-            if (fileOps.renameDirectory(oldRollbackDir, destProfileDir)) {
+            val renamedRollback = fileOps.renameDirectory(oldRollbackDir, destProfileDir)
+            if (renamedRollback) {
                 if (oldRollbackDir.exists() || !verifyDirectoryMatchesSnapshot(destProfileDir, expectedOldFiles)) {
                     throw IOException("Rollback rename did not produce a verified vault directory.")
                 }
@@ -477,7 +518,8 @@ internal object RestoreDirectoryVerifier {
                     source = oldRollbackDir,
                     target = destProfileDir,
                     expected = expectedOldFiles,
-                    fileOps = fileOps
+                    fileOps = fileOps,
+                    preserveTargetIfVerifiedOnSyncError = true
                 )
                 if (copyResult.isFailure) {
                     throw copyResult.exceptionOrNull()
@@ -485,8 +527,7 @@ internal object RestoreDirectoryVerifier {
                 }
                 // Rollback target is now verified and synced — remove rollback copy cleanly.
                 if (!fileOps.deleteRecursively(oldRollbackDir)) {
-                    // Data is already verified back at destProfileDir; note warning only if unlink failed.
-                    fileOps.syncDirectory(vaultRootDir)
+                    runCatching { fileOps.syncDirectory(vaultRootDir) }
                     return Result.failure(
                         IOException("Original vault restored and verified, but rollback directory could not be removed.")
                     )
@@ -496,8 +537,14 @@ internal object RestoreDirectoryVerifier {
 
             // Rollback is verified complete; safe to delete quarantined incomplete new directory.
             if (quarantineDir != null && quarantineDir.exists() && isStrictlyInside(vaultRootDir, quarantineDir)) {
-                runCatching { fileOps.deleteRecursively(quarantineDir) }
-                runCatching { fileOps.syncDirectory(vaultRootDir) }
+                try {
+                    fileOps.deleteRecursively(quarantineDir)
+                    fileOps.syncDirectory(vaultRootDir)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
+                    // Verified original vault is already safely restored at destProfileDir.
+                }
             }
             return Result.success(Unit)
         } catch (ce: CancellationException) {

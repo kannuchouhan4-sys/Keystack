@@ -243,7 +243,7 @@ fun LoginEmailScreen(
                     if (!uiState.isConfigured) {
                         Spacer(modifier = Modifier.height(VaultSpacing.Xs))
                         Text(
-                            text = "Note: Configure SUPABASE_URL and SUPABASE_ANON_KEY in AI Studio Secrets to enable live email delivery.",
+                            text = "Account sign-in is not configured in this build. Your local encrypted vault remains available offline.",
                             style = MaterialTheme.typography.labelSmall,
                             color = VaultTheme.colors.textMuted
                         )

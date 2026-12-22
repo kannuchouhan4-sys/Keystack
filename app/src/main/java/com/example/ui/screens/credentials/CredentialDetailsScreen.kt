@@ -276,7 +276,7 @@ fun CredentialDetailsScreen(
                                     )
                                     Spacer(modifier = Modifier.width(4.dp))
                                     Text(
-                                        text = "FLAG_SECURE · AES-256-GCM",
+                                        text = "Screen capture blocked · AES-256-GCM",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurface
                                     )

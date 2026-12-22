@@ -90,7 +90,9 @@ class EncryptedVaultSecurityTest {
             documentDao = db.documentDao(),
             keyManager = keyManager,
             vaultRootDir = vaultDir,
-            viewerCacheDir = cacheDir
+            viewerCacheDir = cacheDir,
+            onDeleteBiometricKey = { com.example.security.BiometricKeyDeletionResult.AlreadyAbsent },
+            journalDirectorySyncer = {}
         )
     }
 

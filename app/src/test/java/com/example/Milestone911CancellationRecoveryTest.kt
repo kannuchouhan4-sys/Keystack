@@ -100,6 +100,8 @@ class Milestone911CancellationRecoveryTest {
                 deletedHwKeys += id
                 hwCipher.deleteKey(id)
             },
+            onDeleteBiometricKey = { com.example.security.BiometricKeyDeletionResult.AlreadyAbsent },
+            journalDirectorySyncer = {},
             onCancelProfileBackups = { BackupCancellationResult(cancelled = true) },
             fileDeleter = { f -> if (blockFileDelete.get()) false else f.delete() },
             fileRenamer = { src, dst ->

@@ -115,13 +115,13 @@ data class VaultActivityEntry(
 object VaultStorageNotices {
     const val ENCRYPTED_LOCAL_BADGE = "Encrypted locally · AES-256-GCM"
     const val ENCRYPTED_LOCAL_INFO =
-        "Documents, credentials, and sensitive metadata are encrypted locally using AES-256-GCM with a unique per-profile key wrapped by Android Keystore. No cloud backup or recovery is active yet."
+        "Documents, credentials, and sensitive metadata are encrypted locally using AES-256-GCM with a unique per-profile key unlocked by your PIN, password, recovery key, or biometrics. Optional encrypted Google Drive backups can be enabled in Backup & Recovery."
     const val DATA_LOSS_WARNING =
-        "Important: Uninstalling KeyStack, clearing app data, or losing the Android Keystore key can permanently make locally encrypted documents and credentials unrecoverable. Cloud backup and recovery will be added in a later milestone."
+        "Important: Uninstalling KeyStack, clearing app data, or losing your unlock secret and recovery key can permanently make locally encrypted data unrecoverable unless you have a verified encrypted backup in Google Drive."
     const val FLAG_SECURE_NOTE =
-        "Screen capture protection (FLAG_SECURE) is active while viewing this sensitive item. This reduces screenshots and screen recording, though it cannot guarantee protection against external cameras."
+        "Screen capture protection is active while viewing this sensitive item. This blocks screenshots and screen recording, though it cannot prevent photos taken with an external camera."
     const val AUTH_NOT_CONNECTED_NOTE =
-        "Note: Login/OTP authentication screens are still UI previews and do not gate local storage yet."
+        "Local vault storage is gated by your profile PIN, password, recovery key, or biometric key. Account sign-in is kept separate from local encryption."
     const val CREDENTIAL_SECURITY_NOTE =
         "Credentials are encrypted locally with your profile's AES-256-GCM key wrapped by Android Keystore. KeyStack never asks for CVV, card PIN, ATM PIN, UPI PIN, or OTPs."
     const val MAX_IMPORT_SIZE_BYTES: Long = 100L * 1024L * 1024L // 100 MiB safety guard

@@ -161,7 +161,7 @@ fun RecoveryIntroScreen(
                             )
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = "In the security milestone, KeyStack will generate a real offline recovery key unique to your vault. Storing it safely outside your phone protects you from lockouts.",
+                                text = "In the next step, KeyStack generates a unique offline recovery key for your vault. Storing it safely outside your phone protects you from lockouts.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )

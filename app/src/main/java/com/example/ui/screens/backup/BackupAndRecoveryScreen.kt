@@ -186,6 +186,7 @@ fun BackupAndRecoveryScreen(
     val durableState = uiState.profileBackupState
     val effectiveSchedule = durableState?.schedule ?: uiState.preferences.schedule
     val isConnected = uiState.connectionState is DriveConnectionState.Connected
+    val hasBlockingRecovery = uiState.hasBlockingRestoreRecovery
     val verifiedCountForActive = remember(uiState.backups, activeProfileId) {
         uiState.backups.count {
             it.status == BackupStatus.VERIFIED &&
@@ -235,6 +236,20 @@ fun BackupAndRecoveryScreen(
                     .animateContentSize(),
                 verticalArrangement = Arrangement.spacedBy(VaultSpacing.Md)
             ) {
+                // Non-dismissible blocking recovery warning (strictly non-sensitive text)
+                if (hasBlockingRecovery) {
+                    val durabilityNote = uiState.restoreRecoveryIssues.any { it.durabilityUncertain }
+                    BlockingRecoveryBanner(
+                        message = if (durabilityNote) {
+                            "Encrypted vault recovery is pending and storage durability could not be confirmed. " +
+                                "Your encrypted files have been preserved untouched. Backup and restore are paused until recovery completes."
+                        } else {
+                            "Encrypted vault recovery is pending after an interrupted restore. " +
+                                "Your encrypted files have been preserved untouched. Backup and restore are paused until recovery completes."
+                        }
+                    )
+                }
+
                 // Status / error banners
                 uiState.errorMessage?.let { msg ->
                     FeedbackBanner(
@@ -244,13 +259,15 @@ fun BackupAndRecoveryScreen(
                         testTag = "backup_error_banner"
                     )
                 }
-                uiState.bannerMessage?.let { msg ->
-                    FeedbackBanner(
-                        message = msg,
-                        isError = false,
-                        onDismiss = onDismissMessages,
-                        testTag = "backup_status_banner"
-                    )
+                if (!hasBlockingRecovery) {
+                    uiState.bannerMessage?.let { msg ->
+                        FeedbackBanner(
+                            message = msg,
+                            isError = false,
+                            onDismiss = onDismissMessages,
+                            testTag = "backup_status_banner"
+                        )
+                    }
                 }
 
                 // 1. Google Drive Connection Card
@@ -282,6 +299,7 @@ fun BackupAndRecoveryScreen(
                         fallbackSizeBytes = uiState.preferences.lastBackupSizeBytes,
                         isConnected = isConnected,
                         isRunning = uiState.progress.isRunning,
+                        isBackupBlocked = hasBlockingRecovery,
                         onBackupNowClick = onBackupNowClick,
                         onConnectClick = onConnectClick
                     )
@@ -440,7 +458,7 @@ fun BackupAndRecoveryScreen(
                                         } <= 1
                                     BackupVersionRow(
                                         summary = summary,
-                                        enabled = !uiState.progress.isRunning,
+                                        enabled = !uiState.progress.isRunning && !hasBlockingRecovery,
                                         canDelete = !isLastVerified,
                                         showProfileTag = isNewDeviceMode,
                                         onRestoreClick = { selectedRestoreBackup = summary },
@@ -657,6 +675,7 @@ private fun DurableBackupStatusCard(
     fallbackSizeBytes: Long,
     isConnected: Boolean,
     isRunning: Boolean,
+    isBackupBlocked: Boolean,
     onBackupNowClick: () -> Unit,
     onConnectClick: () -> Unit
 ) {
@@ -785,7 +804,7 @@ private fun DurableBackupStatusCard(
             VaultButton(
                 text = if (isConnected) "Backup Now" else "Connect Drive to Back Up",
                 leadingIcon = if (isConnected) Icons.Outlined.CloudUpload else Icons.Outlined.Lock,
-                enabled = !isRunning,
+                enabled = !isRunning && !(isConnected && isBackupBlocked),
                 loading = isRunning,
                 onClick = {
                     if (isConnected) onBackupNowClick() else onConnectClick()
@@ -967,6 +986,53 @@ private fun BackupVersionRow(
                 )
                 Spacer(modifier = Modifier.width(4.dp))
                 Text("Restore")
+            }
+        }
+    }
+}
+
+@Composable
+private fun BlockingRecoveryBanner(
+    message: String
+) {
+    val accent = VaultTheme.colors.warning
+    Surface(
+        shape = VaultShapes.Card,
+        color = accent.copy(alpha = 0.14f),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.45f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("backup_blocking_recovery_banner")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.WarningAmber,
+                contentDescription = "Recovery pending",
+                tint = accent,
+                modifier = Modifier
+                    .padding(top = 2.dp)
+                    .size(20.dp)
+            )
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = "Vault Recovery Pending",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
             }
         }
     }

@@ -84,7 +84,7 @@ class OkHttpSupabaseAuthApiClient(
                 .post(bodyJson.toRequestBody(JSON_MEDIA_TYPE))
                 .build()
 
-            executeCall(request) { code, body, _ ->
+            executeCall(request, isOtpVerifyCall = true) { code, body, _ ->
                 if (code in 200..299) {
                     parseSession(body)
                 } else {
@@ -172,7 +172,7 @@ class OkHttpSupabaseAuthApiClient(
                 .post(bodyJson.toRequestBody(JSON_MEDIA_TYPE))
                 .build()
 
-            executeCall(request) { code, body, _ ->
+            executeCall(request, isOtpVerifyCall = true) { code, body, _ ->
                 if (code in 200..299) {
                     parseSession(body)
                 } else {
@@ -208,6 +208,7 @@ class OkHttpSupabaseAuthApiClient(
     private fun <T> executeCall(
         request: Request,
         isRefreshCall: Boolean = false,
+        isOtpVerifyCall: Boolean = false,
         onSuccessCandidate: (code: Int, body: String, retryAfterSeconds: Int?) -> AuthResult<T>?
     ): AuthResult<T> {
         return try {
@@ -216,7 +217,7 @@ class OkHttpSupabaseAuthApiClient(
                 val body = response.body?.string().orEmpty()
                 val retryAfter = response.header("Retry-After")?.trim()?.toIntOrNull()
                 onSuccessCandidate(code, body, retryAfter)?.let { return it }
-                AuthResult.Failure(mapHttpError(code, body, retryAfter, isRefreshCall))
+                AuthResult.Failure(mapHttpError(code, body, retryAfter, isRefreshCall, isOtpVerifyCall))
             }
         } catch (ce: CancellationException) {
             throw ce
@@ -295,7 +296,8 @@ class OkHttpSupabaseAuthApiClient(
         statusCode: Int,
         rawBody: String,
         retryAfterHeader: Int?,
-        isRefreshCall: Boolean
+        isRefreshCall: Boolean,
+        isOtpVerifyCall: Boolean
     ): AuthError {
         val parsed = runCatching { JSONObject(rawBody) }.getOrNull()
         val errorCode = parsed?.optString("error_code", "").orEmpty()
@@ -344,11 +346,17 @@ class OkHttpSupabaseAuthApiClient(
                     message = "Unable to send a sign-in code for this email. If you are new to Vault, create an account first."
                 )
             }
-            statusCode in listOf(400, 401, 403) &&
+            isOtpVerifyCall && statusCode in listOf(400, 401, 403) &&
                 (rawMsg.contains("token") || rawMsg.contains("otp") || rawMsg.contains("invalid")) -> {
                 AuthError(
                     kind = AuthErrorKind.INVALID_OTP,
                     message = "Invalid verification code. Double-check the 6 digits and try again."
+                )
+            }
+            !isOtpVerifyCall && statusCode == 400 && rawMsg.contains("email") -> {
+                AuthError(
+                    kind = AuthErrorKind.INVALID_EMAIL,
+                    message = "Please enter a valid email address and try again."
                 )
             }
             statusCode == 401 || statusCode == 403 -> {
@@ -378,7 +386,7 @@ class OkHttpSupabaseAuthApiClient(
     private fun <T> notConfiguredFailure(): AuthResult<T> = AuthResult.Failure(
         AuthError(
             kind = AuthErrorKind.NOT_CONFIGURED,
-            message = "Supabase Auth is not configured yet. Add SUPABASE_URL and SUPABASE_ANON_KEY in AI Studio Secrets (see SUPABASE_SETUP.md)."
+            message = "Account sign-in is not configured in this app build. Your local encrypted vault remains fully available."
         )
     )
 

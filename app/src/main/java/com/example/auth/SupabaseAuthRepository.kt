@@ -71,7 +71,7 @@ class SupabaseAuthRepository(
             return AuthResult.Failure(
                 AuthError(
                     AuthErrorKind.NOT_CONFIGURED,
-                    "Supabase Auth is not configured yet. Add SUPABASE_URL and SUPABASE_ANON_KEY in AI Studio Secrets (see SUPABASE_SETUP.md)."
+                    "Account sign-in is not configured in this app build. Your local encrypted vault remains fully available."
                 )
             )
         }
@@ -153,7 +153,7 @@ class SupabaseAuthRepository(
             return AuthResult.Failure(
                 AuthError(
                     AuthErrorKind.NOT_CONFIGURED,
-                    "Supabase Auth is not configured yet. Add SUPABASE_URL and SUPABASE_ANON_KEY in AI Studio Secrets (see SUPABASE_SETUP.md)."
+                    "Account sign-in is not configured in this app build. Your local encrypted vault remains fully available."
                 )
             )
         }
@@ -385,7 +385,7 @@ class SupabaseAuthRepository(
                 return AuthResult.Failure(
                     AuthError(
                         AuthErrorKind.NOT_CONFIGURED,
-                        "Supabase Auth is not configured yet. Add SUPABASE_URL and SUPABASE_ANON_KEY in AI Studio Secrets."
+                        "Account sign-in is not configured in this app build. Your local encrypted vault remains fully available."
                     )
                 )
             }
@@ -457,7 +457,7 @@ class SupabaseAuthRepository(
             return AuthResult.Failure(
                 AuthError(
                     AuthErrorKind.NOT_CONFIGURED,
-                    "Supabase Auth is not configured yet. Add SUPABASE_URL and SUPABASE_ANON_KEY in AI Studio Secrets."
+                    "Account sign-in is not configured in this app build. Your local encrypted vault remains fully available."
                 )
             )
         }
@@ -563,7 +563,7 @@ class SupabaseAuthRepository(
             return AuthResult.Failure(
                 AuthError(
                     AuthErrorKind.NOT_CONFIGURED,
-                    "Supabase Auth is not configured yet. Add SUPABASE_URL and SUPABASE_ANON_KEY in AI Studio Secrets."
+                    "Account sign-in is not configured in this app build. Your local encrypted vault remains fully available."
                 )
             )
         }

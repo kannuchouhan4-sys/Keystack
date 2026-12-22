@@ -308,6 +308,32 @@ class VaultViewModel(
         }
     }
 
+    /**
+     * Atomically locks the active session (zeroing DEKs, recovery keys, viewer caches, and UI
+     * filters/forms synchronously) before switching to [profileId] and inspecting its unlock state.
+     * Prevents parallel-coroutine races when switching from unlocked profile/management screens.
+     */
+    fun switchProfileForUnlock(profileId: String, onNeedsMigration: () -> Unit = {}) {
+        lockNow()
+        viewModelScope.launch {
+            repository.switchProfile(profileId).fold(
+                onSuccess = {
+                    _uiState.update { it.copy(profileError = null) }
+                    val summary = profileAuthRepository.getProfileSummary(profileId)
+                    if (summary != null && !summary.isSecurityConfigured) {
+                        startLegacyMigration(profileId)
+                        onNeedsMigration()
+                    } else if (summary != null && summary.lockoutUntilMillis > System.currentTimeMillis()) {
+                        startLockoutCountdown(summary.lockoutUntilMillis - System.currentTimeMillis())
+                    }
+                },
+                onFailure = { e ->
+                    _uiState.update { it.copy(profileError = e.message ?: "Could not switch profile.") }
+                }
+            )
+        }
+    }
+
     fun unlockActiveProfileWithSecret(
         profileId: String,
         secret: String,
@@ -414,9 +440,20 @@ class VaultViewModel(
                 },
                 onError = { message, keyInvalidated ->
                     if (keyInvalidated) {
-                        viewModelScope.launch { profileAuthRepository.disableBiometric(profileId) }
+                        viewModelScope.launch {
+                            val disableResult = profileAuthRepository.disableBiometric(profileId)
+                            val finalMessage = when (disableResult) {
+                                is com.example.domain.auth.BiometricDisableResult.Disabled -> message
+                                is com.example.domain.auth.BiometricDisableResult.KeystoreCleanupFailed ->
+                                    "$message ${disableResult.safeMessage}"
+                                is com.example.domain.auth.BiometricDisableResult.DatabaseUpdateFailed ->
+                                    "$message ${disableResult.safeMessage}"
+                            }
+                            _uiState.update { it.copy(auth = it.auth.copy(errorMessage = finalMessage)) }
+                        }
+                    } else {
+                        _uiState.update { it.copy(auth = it.auth.copy(errorMessage = message)) }
                     }
-                    _uiState.update { it.copy(auth = it.auth.copy(errorMessage = message)) }
                 }
             )
         }
@@ -443,23 +480,52 @@ class VaultViewModel(
             onSuccess = { envelopeJson ->
                 dekCopy.fill(0)
                 viewModelScope.launch {
-                    profileAuthRepository.enableBiometricEnvelope(profileId, envelopeJson)
-                    onResult(true, "Biometric unlock enabled.")
+                    val saveResult = profileAuthRepository.enableBiometricEnvelope(profileId, envelopeJson)
+                    if (saveResult.isSuccess) {
+                        onResult(true, "Biometric unlock enabled.")
+                    } else {
+                        val rollback = BiometricKeyHelper.deleteBiometricKey(profileId)
+                        val msg = if (rollback.isConfirmedRemoved) {
+                            "Could not save biometric enrollment. Biometric unlock remains disabled; your PIN or password still works."
+                        } else {
+                            "Could not save biometric enrollment. ${rollback.let { (it as? com.example.security.BiometricKeyDeletionResult.Failed)?.safeMessage ?: BiometricKeyHelper.SAFE_KEYSTORE_DELETE_FAILURE }}"
+                        }
+                        onResult(false, msg)
+                    }
                 }
             },
             onError = { message ->
                 dekCopy.fill(0)
                 onResult(false, message)
+            },
+            onKeyRemoved = {
+                viewModelScope.launch {
+                    val disableResult = profileAuthRepository.disableBiometric(profileId)
+                    if (disableResult is com.example.domain.auth.BiometricDisableResult.DatabaseUpdateFailed) {
+                        _uiState.update {
+                            it.copy(auth = it.auth.copy(errorMessage = disableResult.safeMessage))
+                        }
+                    }
+                }
             }
         )
     }
 
-    fun disableBiometricForActiveProfile(onDone: () -> Unit = {}) {
+    fun disableBiometricForActiveProfile(onResult: (Boolean, String) -> Unit = { _, _ -> }) {
         val profileId = activeProfileId.value
-        if (profileId.isBlank()) return
+        if (profileId.isBlank()) {
+            onResult(false, "No active profile selected.")
+            return
+        }
         viewModelScope.launch {
-            profileAuthRepository.disableBiometric(profileId)
-            onDone()
+            when (val result = profileAuthRepository.disableBiometric(profileId)) {
+                is com.example.domain.auth.BiometricDisableResult.Disabled ->
+                    onResult(true, "Biometric unlock disabled.")
+                is com.example.domain.auth.BiometricDisableResult.KeystoreCleanupFailed ->
+                    onResult(false, result.safeMessage)
+                is com.example.domain.auth.BiometricDisableResult.DatabaseUpdateFailed ->
+                    onResult(false, result.safeMessage)
+            }
         }
     }
 
@@ -1106,9 +1172,9 @@ class VaultViewModel(
     }
 
     fun switchProfile(profileId: String) {
+        // Lock and wipe ALL in-memory DEKs, recovery keys, viewer caches, and decrypted UI state synchronously first.
+        lockNow()
         viewModelScope.launch {
-            // Lock and wipe ALL in-memory DEKs, recovery keys, viewer caches, and decrypted UI state first.
-            lockNow()
             repository.switchProfile(profileId).fold(
                 onSuccess = {
                     _uiState.update { it.copy(profileError = null) }
@@ -1216,6 +1282,9 @@ class VaultViewModel(
             repository.deleteProfile(profileId).fold(
                 onSuccess = {
                     repository.cleanupViewerCache()
+                    if (unlockedProfileId.value == profileId || activeProfileId.value == profileId) {
+                        lockNow()
+                    }
                     _uiState.update {
                         it.copy(
                             profileError = null,

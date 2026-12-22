@@ -78,7 +78,7 @@ If you also configure magic-link fallbacks, add your app scheme under **Authenti
 - **Site URL:** Your verified domain (e.g., `https://yourdomain.com`)
 - **Redirect URLs:** Any optional HTTPS/deep-link callbacks you control.
 
-The Milestone 8 Android app uses **six-digit email OTP verification** (`{{ .Token }}`) directly via `POST /auth/v1/verify` with `type: "email"`, so deep links are not required for OTP sign-in.
+The KeyStack Android app uses **six-digit email OTP verification** (`{{ .Token }}`) directly via `POST /auth/v1/verify` with `type: "email"`, so deep links are not required for OTP sign-in.
 
 ---
 

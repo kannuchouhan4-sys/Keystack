@@ -710,13 +710,9 @@ class EncryptedBackupRepository(
         var recoveredDek: ByteArray? = null
         var destProfileDir: File? = null
         var journalEntry: RestoreJournalEntry? = null
-        var dbCommitted = false
-        var oldMovedToRollback = false
-        var newMovedToDest = false
         var hadExistingDir = false
         var expectedNewFiles: List<RestoreExpectedFile> = emptyList()
         var expectedOldFiles: List<RestoreExpectedFile> = emptyList()
-        var preserveRecoveryArtifacts = false
 
         try {
             if (summary.status != BackupStatus.VERIFIED) {
@@ -981,6 +977,28 @@ class EncryptedBackupRepository(
                 emptyList()
             }
 
+            // Capture strictly non-sensitive DB fingerprints so failure recovery and startup
+            // recovery can prove whether Room committed OLD or NEW state even on same-name overwrites.
+            val oldDbDocs = if (existingProfile != null) {
+                documentDao.getDocumentsForProfile(header.profileId).map { it.encryptedFileName }.sorted()
+            } else {
+                null
+            }
+            val oldDbCredCount = if (existingProfile != null) {
+                credentialDao.getCredentialsForProfile(header.profileId).size
+            } else {
+                null
+            }
+            val oldProfileLastActive = existingProfile?.lastActiveAtMillis
+            val newDbDocs = sensitive.documents.map { File(it.encryptedFileName).name }.sorted()
+            val newDbCredCount = sensitive.credentials.size
+            val rawNow = nowMillis()
+            val restoredLastActiveMillis = if (oldProfileLastActive != null && rawNow == oldProfileLastActive) {
+                oldProfileLastActive + 1L
+            } else {
+                rawNow
+            }
+
             // State 1: RESTORE_STARTED
             var entry = RestoreJournalEntry(
                 profileId = header.profileId,
@@ -992,7 +1010,13 @@ class EncryptedBackupRepository(
                 hadExistingDir = hadExistingDir,
                 expectedNewFiles = expectedNewFiles,
                 expectedOldFiles = expectedOldFiles,
-                updatedAtMillis = nowMillis()
+                updatedAtMillis = nowMillis(),
+                expectedOldDocFileNames = oldDbDocs,
+                expectedNewDocFileNames = newDbDocs,
+                expectedOldCredCount = oldDbCredCount,
+                expectedNewCredCount = newDbCredCount,
+                expectedOldProfileLastActiveMillis = oldProfileLastActive,
+                expectedNewProfileLastActiveMillis = restoredLastActiveMillis
             )
             journalEntry = entry
             persistRestoreJournalEntry(entry)
@@ -1003,7 +1027,8 @@ class EncryptedBackupRepository(
                 source = activeDownloadDir,
                 target = activeNewStageDir,
                 expected = expectedNewFiles,
-                fileOps = restoreFileOps
+                fileOps = restoreFileOps,
+                preserveTargetIfVerifiedOnSyncError = true
             )
             if (copyNewResult.isFailure) {
                 throw copyNewResult.exceptionOrNull()
@@ -1017,74 +1042,75 @@ class EncryptedBackupRepository(
             persistRestoreJournalEntry(entry)
 
             // State 3: Move existing vault directory to oldRollbackDir (same filesystem).
-            // Never delete activeDestDir until oldRollbackDir is verified intact with matching hashes.
+            // Update in-memory mutation tracking IMMEDIATELY after rename returns true — zero
+            // throwing calls between the filesystem mutation and recording it.
             if (hadExistingDir) {
-                if (restoreFileOps.renameDirectory(activeDestDir, activeOldRollbackDir)) {
+                val renamedOld = restoreFileOps.renameDirectory(activeDestDir, activeOldRollbackDir)
+                if (renamedOld) {
+                    entry = entry.copy(
+                        state = RestoreJournalState.OLD_DATA_STAGED,
+                        updatedAtMillis = nowMillis()
+                    )
+                    journalEntry = entry
+
                     if (activeDestDir.exists() ||
                         !RestoreDirectoryVerifier.verifyDirectoryMatchesSnapshot(activeOldRollbackDir, expectedOldFiles)
                     ) {
                         throw IOException("Existing vault rollback staging rename could not be verified.")
                     }
                     restoreFileOps.syncDirectory(vaultRootDir)
+                    persistRestoreJournalEntry(entry)
                 } else {
                     val copyOldResult = RestoreDirectoryVerifier.copyDirectoryAndVerify(
                         vaultRootDir = vaultRootDir,
                         source = activeDestDir,
                         target = activeOldRollbackDir,
                         expected = expectedOldFiles,
-                        fileOps = restoreFileOps
+                        fileOps = restoreFileOps,
+                        preserveTargetIfVerifiedOnSyncError = true
                     )
                     if (copyOldResult.isFailure) {
                         throw copyOldResult.exceptionOrNull()
                             ?: IOException("Failed to copy and verify existing vault before restore.")
                     }
-                    // Old data is now verified intact in oldRollbackDir — persist OLD_DATA_STAGED before removing original.
+                    // Old data is verified intact in oldRollbackDir — persist OLD_DATA_STAGED before removing original.
                     entry = entry.copy(
                         state = RestoreJournalState.OLD_DATA_STAGED,
                         updatedAtMillis = nowMillis()
                     )
                     journalEntry = entry
                     persistRestoreJournalEntry(entry)
-                    oldMovedToRollback = true
 
                     if (!restoreFileOps.deleteRecursively(activeDestDir)) {
                         throw IOException("Unable to clear original vault directory after verified rollback copy.")
                     }
                     restoreFileOps.syncDirectory(vaultRootDir)
                 }
-                if (!oldMovedToRollback) {
-                    oldMovedToRollback = true
-                    entry = entry.copy(
-                        state = RestoreJournalState.OLD_DATA_STAGED,
-                        updatedAtMillis = nowMillis()
-                    )
-                    journalEntry = entry
-                    persistRestoreJournalEntry(entry)
-                }
             }
 
             // Place verified new directory at destProfileDir.
-            if (restoreFileOps.renameDirectory(activeNewStageDir, activeDestDir)) {
+            // Update in-memory state IMMEDIATELY after rename returns true (before verify/sync).
+            val renamedNew = restoreFileOps.renameDirectory(activeNewStageDir, activeDestDir)
+            if (renamedNew) {
                 if (activeNewStageDir.exists() ||
                     !RestoreDirectoryVerifier.verifyDirectoryMatchesSnapshot(activeDestDir, expectedNewFiles)
                 ) {
                     throw IOException("Staged new vault directory rename could not be verified.")
                 }
                 restoreFileOps.syncDirectory(vaultRootDir)
-                newMovedToDest = true
             } else {
                 val installResult = RestoreDirectoryVerifier.copyDirectoryAndVerify(
                     vaultRootDir = vaultRootDir,
                     source = activeNewStageDir,
                     target = activeDestDir,
                     expected = expectedNewFiles,
-                    fileOps = restoreFileOps
+                    fileOps = restoreFileOps,
+                    preserveTargetIfVerifiedOnSyncError = true
                 )
                 if (installResult.isFailure) {
                     throw installResult.exceptionOrNull()
                         ?: IOException("Failed to install verified new vault files.")
                 }
-                newMovedToDest = true
                 if (!restoreFileOps.deleteRecursively(activeNewStageDir)) {
                     throw IOException("New vault files installed and verified, but staging directory could not be removed.")
                 }
@@ -1095,14 +1121,13 @@ class EncryptedBackupRepository(
                 ProfileSecurityMethod.PIN -> ProfileEntity.SECURITY_METHOD_PIN
                 ProfileSecurityMethod.PASSWORD -> ProfileEntity.SECURITY_METHOD_PASSWORD
             }
-            val now = nowMillis()
             val restoredProfile = ProfileEntity(
                 profileId = header.profileId,
                 displayLabel = sensitive.displayLabel.ifBlank { "Vault #REST" },
                 wrappedDekBase64 = "",
                 keyVersion = sensitive.keyVersion,
                 createdAtMillis = sensitive.profileCreatedAtMillis,
-                lastActiveAtMillis = now,
+                lastActiveAtMillis = restoredLastActiveMillis,
                 encryptedProfileInfoBase64 = sensitive.encryptedProfileInfoBase64,
                 securityMethod = methodStr,
                 pinKeyEnvelopeBase64 = freshPinEnvelope,
@@ -1150,7 +1175,6 @@ class EncryptedBackupRepository(
                     )
                 }
             }
-            dbCommitted = true
             entry = entry.copy(
                 state = RestoreJournalState.DATABASE_UPDATED,
                 updatedAtMillis = nowMillis()
@@ -1160,11 +1184,10 @@ class EncryptedBackupRepository(
 
             // State 5: Verify new files match expected snapshot AFTER database commit before removing oldRollbackDir.
             if (!RestoreDirectoryVerifier.verifyDirectoryMatchesSnapshot(activeDestDir, expectedNewFiles)) {
-                preserveRecoveryArtifacts = true
                 val recoveryEntry = entry.copy(
                     state = RestoreJournalState.RECOVERY_REQUIRED,
                     updatedAtMillis = nowMillis(),
-                    detail = "Database updated, but restored vault files failed post-commit verification. Rollback artifacts preserved."
+                    detail = "Restore interrupted after database update; recovery artifacts preserved."
                 )
                 journalEntry = recoveryEntry
                 tryPersistRecoveryState(recoveryEntry)
@@ -1180,34 +1203,40 @@ class EncryptedBackupRepository(
             // State 6: Only now that NEW_DATA_VERIFIED is durably recorded is it safe to remove oldRollbackDir.
             if (hadExistingDir && activeOldRollbackDir.exists()) {
                 if (!restoreFileOps.deleteRecursively(activeOldRollbackDir)) {
-                    preserveRecoveryArtifacts = true
                     val recoveryEntry = entry.copy(
-                        state = RestoreJournalState.NEW_DATA_VERIFIED,
+                        state = RestoreJournalState.RECOVERY_REQUIRED,
                         updatedAtMillis = nowMillis(),
-                        detail = "Restore verified, but old rollback directory could not be removed automatically."
+                        detail = "Restore is verified, but cleanup could not finish. Recovery artifacts are preserved."
                     )
                     journalEntry = recoveryEntry
                     tryPersistRecoveryState(recoveryEntry)
-                } else {
-                    restoreFileOps.syncDirectory(vaultRootDir)
+                    throw IOException("Restore verified, but old rollback directory could not be removed.")
                 }
+                restoreFileOps.syncDirectory(vaultRootDir)
             }
             if (activeNewStageDir.exists()) {
-                runCatching { restoreFileOps.deleteRecursively(activeNewStageDir) }
-                runCatching { restoreFileOps.syncDirectory(vaultRootDir) }
+                if (!restoreFileOps.deleteRecursively(activeNewStageDir)) {
+                    val recoveryEntry = entry.copy(
+                        state = RestoreJournalState.RECOVERY_REQUIRED,
+                        updatedAtMillis = nowMillis(),
+                        detail = "Restore is verified, but temporary staging cleanup could not finish."
+                    )
+                    journalEntry = recoveryEntry
+                    tryPersistRecoveryState(recoveryEntry)
+                    throw IOException("Restore verified, but temporary staging directory could not be removed.")
+                }
+                restoreFileOps.syncDirectory(vaultRootDir)
             }
 
-            if (!preserveRecoveryArtifacts) {
-                entry = entry.copy(
-                    state = RestoreJournalState.RESTORE_COMMITTED,
-                    updatedAtMillis = nowMillis()
-                )
-                journalEntry = entry
-                persistRestoreJournalEntry(entry)
-                removeRestoreJournalEntry(entry.profileId, entry.backupId)
-            }
+            entry = entry.copy(
+                state = RestoreJournalState.RESTORE_COMMITTED,
+                updatedAtMillis = nowMillis()
+            )
+            journalEntry = entry
+            persistRestoreJournalEntry(entry)
+            removeRestoreJournalEntry(entry.profileId, entry.backupId)
 
-            // Transaction committed and new data verified — unlock the restored profile in memory.
+            // Transaction committed, new data verified, rollback removed, and journal cleared cleanly.
             keyManager.unlockWithDek(header.profileId, dek)
 
             onProgress(
@@ -1233,36 +1262,26 @@ class EncryptedBackupRepository(
             )
         } catch (ce: CancellationException) {
             withContext(NonCancellable) {
-                val keep = handleRestoreFailureRecovery(
+                handleRestoreFailureRecovery(
                     entry = journalEntry,
-                    dbCommitted = dbCommitted,
-                    oldMovedToRollback = oldMovedToRollback,
-                    newMovedToDest = newMovedToDest,
                     hadExistingDir = hadExistingDir,
                     oldRollbackDir = oldRollbackDir,
                     newStageDir = newStageDir,
                     destProfileDir = destProfileDir,
-                    expectedOldFiles = expectedOldFiles,
                     causeMessage = "Restore cancelled."
                 )
-                if (keep) preserveRecoveryArtifacts = true
             }
             onProgress(BackupProgressState(isRunning = false, stage = BackupStage.IDLE))
             throw ce
         } catch (e: Exception) {
-            val keep = handleRestoreFailureRecovery(
+            handleRestoreFailureRecovery(
                 entry = journalEntry,
-                dbCommitted = dbCommitted,
-                oldMovedToRollback = oldMovedToRollback,
-                newMovedToDest = newMovedToDest,
                 hadExistingDir = hadExistingDir,
                 oldRollbackDir = oldRollbackDir,
                 newStageDir = newStageDir,
                 destProfileDir = destProfileDir,
-                expectedOldFiles = expectedOldFiles,
                 causeMessage = e.message ?: "Restore failed."
             )
-            if (keep) preserveRecoveryArtifacts = true
             onProgress(BackupProgressState(isRunning = false, stage = BackupStage.IDLE))
             Result.failure(e)
         } finally {
@@ -1291,7 +1310,10 @@ class EncryptedBackupRepository(
      * - `DATABASE_UPDATED` / `NEW_DATA_VERIFIED`: if `destProfileDir` matches `expectedNewFiles`
      *   (count, names, sizes, SHA-256), removes `oldRollbackDir`, commits `RESTORE_COMMITTED`,
      *   and clears the entry; otherwise preserves ALL artifacts and emits `RECOVERY_REQUIRED`.
-     * - `RESTORE_COMMITTED` / `ROLLBACK_COMPLETED`: removes leftover stale journal entry cleanly.
+     * - `RESTORE_COMMITTED` / `ROLLBACK_COMPLETED`: cleared only after positively verifying
+     *   matching filesystem state, absence of recovery directories, complete DB fingerprints, and
+     *   exact expected Room database state (`MATCHES_NEW`, `MATCHES_OLD`, or `MISSING` for a true
+     *   new-profile rollback); otherwise preserved and escalated to `RECOVERY_REQUIRED`.
      */
     suspend fun recoverInterruptedRestores(): RestoreRecoveryReport = withContext(Dispatchers.IO) {
         if (!operationMutex.tryLock()) {
@@ -1311,7 +1333,8 @@ class EncryptedBackupRepository(
                     state = RestoreJournalState.RECOVERY_REQUIRED,
                     destProfileDirName = "",
                     newStageDirName = RestoreJournalConstants.JOURNAL_FILE_NAME,
-                    detail = "Restore recovery journal could not be read; all restore artifacts were preserved untouched."
+                    detail = "Restore recovery journal could not be read; all restore artifacts were preserved untouched.",
+                    durabilityUncertain = true
                 )
                 remaining += corruptWarning
                 recordInMemoryRestoreWarning(corruptWarning)
@@ -1337,155 +1360,24 @@ class EncryptedBackupRepository(
                     continue
                 }
 
-                when (entry.state) {
-                    RestoreJournalState.RESTORE_COMMITTED,
-                    RestoreJournalState.ROLLBACK_COMPLETED -> {
-                        if (entry.state == RestoreJournalState.RESTORE_COMMITTED) {
-                            cleanedStaleEntries += entry.backupId
-                        } else {
-                            cleanedStaleEntries += entry.backupId
-                        }
+                when (val outcome = reconcileRestoreEntry(entry, destDir, newDir, oldDir, isInProcessFailure = false)) {
+                    ReconcileOutcome.Committed -> {
+                        completedCommits += entry.backupId
                         journalChanged = true
                     }
-
-                    RestoreJournalState.RESTORE_STARTED,
-                    RestoreJournalState.NEW_DATA_STAGED -> {
-                        if (oldDir != null && oldDir.exists()) {
-                            // Unexpected old rollback dir present during pre-swap state: ambiguous, preserve all!
-                            remaining += entry.copy(
-                                state = RestoreJournalState.RECOVERY_REQUIRED,
-                                detail = "Unexpected rollback directory found during early restore state; preserved untouched."
-                            )
-                            journalChanged = true
-                        } else {
-                            if (newDir.exists() && isStrictlyInside(vaultRootDir, newDir)) {
-                                runCatching { restoreFileOps.deleteRecursively(newDir) }
-                                runCatching { restoreFileOps.syncDirectory(vaultRootDir) }
-                            }
-                            cleanedStaleEntries += entry.backupId
+                    ReconcileOutcome.RolledBack -> {
+                        completedRollbacks += entry.backupId
+                        journalChanged = true
+                    }
+                    ReconcileOutcome.CleanedPreSwap -> {
+                        cleanedStaleEntries += entry.backupId
+                        journalChanged = true
+                    }
+                    is ReconcileOutcome.NeedsRecovery -> {
+                        if (outcome.entry != entry) {
                             journalChanged = true
                         }
-                    }
-
-                    RestoreJournalState.OLD_DATA_STAGED,
-                    RestoreJournalState.ROLLBACK_REQUIRED -> {
-                        if (entry.hadExistingDir && oldDir != null && oldDir.exists()) {
-                            val destExistsAndMatchesNew = destDir.exists() &&
-                                RestoreDirectoryVerifier.verifyDirectoryMatchesSnapshot(destDir, entry.expectedNewFiles)
-                            val destExistsAndMatchesOld = destDir.exists() &&
-                                RestoreDirectoryVerifier.verifyDirectoryMatchesSnapshot(destDir, entry.expectedOldFiles)
-                            when {
-                                destExistsAndMatchesOld -> {
-                                    // Original is already verified at destDir; clean rollback only if oldDir still matches.
-                                    if (RestoreDirectoryVerifier.verifyDirectoryMatchesSnapshot(oldDir, entry.expectedOldFiles)) {
-                                        val deletedOld = restoreFileOps.deleteRecursively(oldDir)
-                                        if (newDir.exists()) {
-                                            runCatching { restoreFileOps.deleteRecursively(newDir) }
-                                        }
-                                        if (deletedOld) {
-                                            runCatching { restoreFileOps.syncDirectory(vaultRootDir) }
-                                            completedRollbacks += entry.backupId
-                                            journalChanged = true
-                                        } else {
-                                            remaining += entry.copy(
-                                                state = RestoreJournalState.RECOVERY_REQUIRED,
-                                                detail = "Original vault verified, but rollback directory could not be removed."
-                                            )
-                                            journalChanged = true
-                                        }
-                                    } else {
-                                        remaining += entry.copy(
-                                            state = RestoreJournalState.RECOVERY_REQUIRED,
-                                            detail = "Ambiguous restore state detected; both directories preserved untouched."
-                                        )
-                                        journalChanged = true
-                                    }
-                                }
-                                !destDir.exists() || destExistsAndMatchesNew -> {
-                                    val rollbackResult = RestoreDirectoryVerifier.restoreRollbackDirectoryVerified(
-                                        vaultRootDir = vaultRootDir,
-                                        oldRollbackDir = oldDir,
-                                        destProfileDir = destDir,
-                                        expectedOldFiles = entry.expectedOldFiles,
-                                        fileOps = restoreFileOps
-                                    )
-                                    if (rollbackResult.isSuccess) {
-                                        if (newDir.exists()) {
-                                            runCatching { restoreFileOps.deleteRecursively(newDir) }
-                                            runCatching { restoreFileOps.syncDirectory(vaultRootDir) }
-                                        }
-                                        completedRollbacks += entry.backupId
-                                        journalChanged = true
-                                    } else {
-                                        remaining += entry.copy(
-                                            state = RestoreJournalState.RECOVERY_REQUIRED,
-                                            detail = rollbackResult.exceptionOrNull()?.message
-                                                ?: "Verified rollback failed during startup recovery; artifacts preserved."
-                                        )
-                                        journalChanged = true
-                                    }
-                                }
-                                else -> {
-                                    // Both destDir and oldDir exist with unrecognized contents — do not overwrite!
-                                    remaining += entry.copy(
-                                        state = RestoreJournalState.RECOVERY_REQUIRED,
-                                        detail = "Ambiguous vault directory state after interrupted restore; all directories preserved."
-                                    )
-                                    journalChanged = true
-                                }
-                            }
-                        } else if (!entry.hadExistingDir) {
-                            if (newDir.exists()) {
-                                runCatching { restoreFileOps.deleteRecursively(newDir) }
-                                runCatching { restoreFileOps.syncDirectory(vaultRootDir) }
-                            }
-                            cleanedStaleEntries += entry.backupId
-                            journalChanged = true
-                        } else {
-                            remaining += entry.copy(
-                                state = RestoreJournalState.RECOVERY_REQUIRED,
-                                detail = "Expected rollback directory is missing after interrupted restore."
-                            )
-                            journalChanged = true
-                        }
-                    }
-
-                    RestoreJournalState.DATABASE_UPDATED,
-                    RestoreJournalState.NEW_DATA_VERIFIED -> {
-                        val destMatchesNew = RestoreDirectoryVerifier.verifyDirectoryMatchesSnapshot(
-                            destDir,
-                            entry.expectedNewFiles
-                        )
-                        if (destMatchesNew) {
-                            var oldCleaned = true
-                            if (oldDir != null && oldDir.exists()) {
-                                oldCleaned = restoreFileOps.deleteRecursively(oldDir)
-                            }
-                            if (newDir.exists()) {
-                                runCatching { restoreFileOps.deleteRecursively(newDir) }
-                            }
-                            if (oldCleaned) {
-                                runCatching { restoreFileOps.syncDirectory(vaultRootDir) }
-                                completedCommits += entry.backupId
-                                journalChanged = true
-                            } else {
-                                remaining += entry.copy(
-                                    state = RestoreJournalState.RECOVERY_REQUIRED,
-                                    detail = "Restored vault verified, but old rollback directory could not be removed."
-                                )
-                                journalChanged = true
-                            }
-                        } else {
-                            remaining += entry.copy(
-                                state = RestoreJournalState.RECOVERY_REQUIRED,
-                                detail = "Database was updated before interruption, but vault files did not match expected hashes; all directories preserved."
-                            )
-                            journalChanged = true
-                        }
-                    }
-
-                    RestoreJournalState.RECOVERY_REQUIRED -> {
-                        remaining += entry
+                        remaining += outcome.entry
                     }
                 }
             }
@@ -1497,7 +1389,7 @@ class EncryptedBackupRepository(
                     } else {
                         restoreJournalStore.writeEntriesDurably(remaining)
                     }
-                    inMemoryRestoreWarnings = emptyList()
+                    inMemoryRestoreWarnings = inMemoryRestoreWarnings.filterNot { it.durabilityUncertain }
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (e: RestoreJournalDurabilityException) {
@@ -1508,6 +1400,24 @@ class EncryptedBackupRepository(
                         destProfileDirName = "",
                         newStageDirName = RestoreJournalConstants.JOURNAL_FILE_NAME,
                         detail = e.message,
+                        durabilityUncertain = true
+                    )
+                    recordInMemoryRestoreWarning(warning)
+                    refreshPendingRestoreIssues(entries)
+                    return@withContext RestoreRecoveryReport(
+                        completedCommits = completedCommits,
+                        completedRollbacks = completedRollbacks,
+                        cleanedStaleEntries = cleanedStaleEntries,
+                        unresolved = entries + warning
+                    )
+                } catch (e: IOException) {
+                    val warning = RestoreJournalEntry(
+                        profileId = "",
+                        backupId = "",
+                        state = RestoreJournalState.RECOVERY_REQUIRED,
+                        destProfileDirName = "",
+                        newStageDirName = RestoreJournalConstants.JOURNAL_FILE_NAME,
+                        detail = "Restore journal update failed; recovery artifacts are preserved.",
                         durabilityUncertain = true
                     )
                     recordInMemoryRestoreWarning(warning)
@@ -1542,142 +1452,531 @@ class EncryptedBackupRepository(
         }
     }
 
-    private fun handleRestoreFailureRecovery(
+    private enum class ObservedDbRestoreState {
+        MISSING,
+        MATCHES_NEW,
+        MATCHES_OLD,
+        AMBIGUOUS
+    }
+
+    private sealed interface ReconcileOutcome {
+        data object Committed : ReconcileOutcome
+        data object RolledBack : ReconcileOutcome
+        data object CleanedPreSwap : ReconcileOutcome
+        data class NeedsRecovery(val entry: RestoreJournalEntry) : ReconcileOutcome
+    }
+
+    private fun hasCompleteNewDbFingerprint(entry: RestoreJournalEntry): Boolean =
+        entry.expectedNewDocFileNames != null &&
+            entry.expectedNewCredCount != null &&
+            entry.expectedNewProfileLastActiveMillis != null
+
+    private fun hasCompleteOldDbFingerprint(entry: RestoreJournalEntry): Boolean =
+        entry.expectedOldDocFileNames != null &&
+            entry.expectedOldCredCount != null &&
+            entry.expectedOldProfileLastActiveMillis != null
+
+    private fun hasAnyOldDbFingerprint(entry: RestoreJournalEntry): Boolean =
+        entry.expectedOldDocFileNames != null ||
+            entry.expectedOldCredCount != null ||
+            entry.expectedOldProfileLastActiveMillis != null
+
+    /**
+     * Queries the actual Room database state for [entry] so recovery never guesses from stale
+     * in-memory boolean flags or incomplete legacy metadata.
+     *
+     * Missing DB fingerprint fields are never silently treated as a match, and filenames alone
+     * are never used to infer database correctness.
+     */
+    private suspend fun observeDbRestoreState(entry: RestoreJournalEntry): ObservedDbRestoreState {
+        return try {
+            val profile = profileDao.getProfileById(entry.profileId)
+            val docs = documentDao.getDocumentsForProfile(entry.profileId).map { File(it.encryptedFileName).name }.sorted()
+            val credCount = credentialDao.getCredentialsForProfile(entry.profileId).size
+            if (profile == null) {
+                return if (docs.isEmpty() && credCount == 0) {
+                    ObservedDbRestoreState.MISSING
+                } else {
+                    ObservedDbRestoreState.AMBIGUOUS
+                }
+            }
+            val isNew = hasCompleteNewDbFingerprint(entry) &&
+                entry.expectedNewDocFileNames == docs &&
+                entry.expectedNewCredCount == credCount &&
+                entry.expectedNewProfileLastActiveMillis == profile.lastActiveAtMillis
+            val isOld = hasCompleteOldDbFingerprint(entry) &&
+                entry.expectedOldDocFileNames == docs &&
+                entry.expectedOldCredCount == credCount &&
+                entry.expectedOldProfileLastActiveMillis == profile.lastActiveAtMillis
+
+            when {
+                isNew && !isOld -> ObservedDbRestoreState.MATCHES_NEW
+                isOld && !isNew -> ObservedDbRestoreState.MATCHES_OLD
+                else -> ObservedDbRestoreState.AMBIGUOUS
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            ObservedDbRestoreState.AMBIGUOUS
+        }
+    }
+
+    /**
+     * Unified recovery decision matrix (states A-J) driven strictly by verified filesystem
+     * snapshots and observed Room database state — NEVER by stale in-memory booleans.
+     */
+    private suspend fun reconcileRestoreEntry(
+        entry: RestoreJournalEntry,
+        destDir: File,
+        newDir: File,
+        oldDir: File?,
+        isInProcessFailure: Boolean
+    ): ReconcileOutcome {
+        val terminalPhase = when (entry.state) {
+            RestoreJournalState.RESTORE_COMMITTED -> RestoreJournalState.RESTORE_COMMITTED
+            RestoreJournalState.ROLLBACK_COMPLETED -> RestoreJournalState.ROLLBACK_COMPLETED
+            RestoreJournalState.RECOVERY_REQUIRED -> entry.pendingTerminalState
+            else -> null
+        }
+        if (entry.state == RestoreJournalState.RECOVERY_REQUIRED && terminalPhase == null) {
+            return ReconcileOutcome.NeedsRecovery(entry)
+        }
+
+        val destExists = destDir.exists()
+        val destMatchesNew = destExists &&
+            RestoreDirectoryVerifier.verifyDirectoryMatchesSnapshot(destDir, entry.expectedNewFiles)
+        val destMatchesOld = entry.hadExistingDir && destExists &&
+            RestoreDirectoryVerifier.verifyDirectoryMatchesSnapshot(destDir, entry.expectedOldFiles)
+        val oldExists = oldDir != null && oldDir.exists()
+        val oldMatchesOld = oldDir != null && oldExists &&
+            RestoreDirectoryVerifier.verifyDirectoryMatchesSnapshot(oldDir, entry.expectedOldFiles)
+        val newExists = newDir.exists()
+        val dbState = observeDbRestoreState(entry)
+
+        // Leftover terminal journal entries (and terminal entries retrying from RECOVERY_REQUIRED)
+        // are cleared ONLY after strictly verifying disk state, complete DB fingerprints, and exact DB state.
+        if (terminalPhase == RestoreJournalState.RESTORE_COMMITTED) {
+            val clean = !oldExists &&
+                !newExists &&
+                destMatchesNew &&
+                hasCompleteNewDbFingerprint(entry) &&
+                dbState == ObservedDbRestoreState.MATCHES_NEW
+            return if (clean) {
+                ReconcileOutcome.CleanedPreSwap
+            } else {
+                ReconcileOutcome.NeedsRecovery(
+                    entry.copy(
+                        state = RestoreJournalState.RECOVERY_REQUIRED,
+                        updatedAtMillis = nowMillis(),
+                        detail = "Restore completion state could not be verified; recovery artifacts preserved.",
+                        pendingTerminalState = RestoreJournalState.RESTORE_COMMITTED
+                    )
+                )
+            }
+        }
+        if (terminalPhase == RestoreJournalState.ROLLBACK_COMPLETED) {
+            val clean = when {
+                entry.hadExistingDir -> {
+                    !oldExists &&
+                        !newExists &&
+                        destMatchesOld &&
+                        hasCompleteOldDbFingerprint(entry) &&
+                        dbState == ObservedDbRestoreState.MATCHES_OLD
+                }
+                hasAnyOldDbFingerprint(entry) -> {
+                    // Profile existed in Room without a local directory before restore: require positive MATCHES_OLD.
+                    !oldExists &&
+                        !newExists &&
+                        !destExists &&
+                        hasCompleteOldDbFingerprint(entry) &&
+                        dbState == ObservedDbRestoreState.MATCHES_OLD
+                }
+                else -> {
+                    // True new-profile restore (no prior directory or DB profile): require positively confirmed MISSING.
+                    !oldExists &&
+                        !newExists &&
+                        !destExists &&
+                        dbState == ObservedDbRestoreState.MISSING
+                }
+            }
+            return if (clean) {
+                ReconcileOutcome.CleanedPreSwap
+            } else {
+                ReconcileOutcome.NeedsRecovery(
+                    entry.copy(
+                        state = RestoreJournalState.RECOVERY_REQUIRED,
+                        updatedAtMillis = nowMillis(),
+                        detail = "Rollback completion state could not be verified; recovery artifacts preserved.",
+                        pendingTerminalState = RestoreJournalState.ROLLBACK_COMPLETED
+                    )
+                )
+            }
+        }
+
+        // Case E & I: Database definitively committed NEW state (even if journal write failed before DATABASE_UPDATED).
+        val dbCommittedNew = dbState == ObservedDbRestoreState.MATCHES_NEW ||
+            (dbState != ObservedDbRestoreState.MATCHES_OLD &&
+                (entry.state == RestoreJournalState.DATABASE_UPDATED || entry.state == RestoreJournalState.NEW_DATA_VERIFIED))
+
+        if (dbCommittedNew) {
+            if (!destMatchesNew) {
+                // Never roll back files alone over a committed database — preserve all artifacts!
+                return ReconcileOutcome.NeedsRecovery(
+                    entry.copy(
+                        state = RestoreJournalState.RECOVERY_REQUIRED,
+                        updatedAtMillis = nowMillis(),
+                        detail = "Database updated, but restored vault files could not be verified. Recovery artifacts preserved."
+                    )
+                )
+            }
+            // Case F: Dest matches new and DB is committed — finish cleaning old/new dirs and sync.
+            if (oldExists) {
+                if (!restoreFileOps.deleteRecursively(oldDir)) {
+                    return ReconcileOutcome.NeedsRecovery(
+                        entry.copy(
+                            state = RestoreJournalState.RECOVERY_REQUIRED,
+                            updatedAtMillis = nowMillis(),
+                            detail = "Restored vault verified, but rollback directory cleanup failed. Recovery artifacts preserved."
+                        )
+                    )
+                }
+            }
+            if (newExists && isStrictlyInside(vaultRootDir, newDir)) {
+                if (!restoreFileOps.deleteRecursively(newDir)) {
+                    return ReconcileOutcome.NeedsRecovery(
+                        entry.copy(
+                            state = RestoreJournalState.RECOVERY_REQUIRED,
+                            updatedAtMillis = nowMillis(),
+                            detail = "Restored vault verified, but staging directory cleanup failed. Recovery artifacts preserved."
+                        )
+                    )
+                }
+            }
+            try {
+                restoreFileOps.syncDirectory(vaultRootDir)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                return ReconcileOutcome.NeedsRecovery(
+                    entry.copy(
+                        state = RestoreJournalState.RECOVERY_REQUIRED,
+                        updatedAtMillis = nowMillis(),
+                        detail = "Restored vault verified, but directory durability sync failed. Recovery pending.",
+                        durabilityUncertain = true
+                    )
+                )
+            }
+            return ReconcileOutcome.Committed
+        }
+
+        // Cases G & H: New-profile restore (no existing directory on device prior to restore).
+        if (!entry.hadExistingDir) {
+            if (oldExists) {
+                return ReconcileOutcome.NeedsRecovery(
+                    entry.copy(
+                        state = RestoreJournalState.RECOVERY_REQUIRED,
+                        updatedAtMillis = nowMillis(),
+                        detail = "Unexpected rollback directory found for new-profile restore; artifacts preserved."
+                    )
+                )
+            }
+            // Case H: Never delete an installed destination merely because a later sync or journal write failed.
+            if (destExists) {
+                return ReconcileOutcome.NeedsRecovery(
+                    entry.copy(
+                        state = RestoreJournalState.RECOVERY_REQUIRED,
+                        updatedAtMillis = nowMillis(),
+                        detail = "New-profile restore stopped after staging destination files. Data preserved for recovery."
+                    )
+                )
+            }
+            // Case G: Dest absent and DB missing — safe to remove incomplete newStageDir and clear journal.
+            if (dbState == ObservedDbRestoreState.MISSING) {
+                if (newExists && isStrictlyInside(vaultRootDir, newDir)) {
+                    if (!restoreFileOps.deleteRecursively(newDir)) {
+                        return ReconcileOutcome.NeedsRecovery(
+                            entry.copy(
+                                state = RestoreJournalState.RECOVERY_REQUIRED,
+                                updatedAtMillis = nowMillis(),
+                                detail = "Incomplete staging directory could not be removed. Recovery pending."
+                            )
+                        )
+                    }
+                }
+                return try {
+                    restoreFileOps.syncDirectory(vaultRootDir)
+                    ReconcileOutcome.CleanedPreSwap
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
+                    ReconcileOutcome.NeedsRecovery(
+                        entry.copy(
+                            state = RestoreJournalState.RECOVERY_REQUIRED,
+                            updatedAtMillis = nowMillis(),
+                            detail = "Directory durability sync failed after cleanup. Recovery pending.",
+                            durabilityUncertain = true
+                        )
+                    )
+                }
+            }
+            return ReconcileOutcome.NeedsRecovery(
+                entry.copy(
+                    state = RestoreJournalState.RECOVERY_REQUIRED,
+                    updatedAtMillis = nowMillis(),
+                    detail = "New-profile restore state is ambiguous; all recovery artifacts preserved."
+                )
+            )
+        }
+
+        // Existing-profile restore (hadExistingDir == true) where DB did NOT commit NEW state.
+        // Case A: Pre-swap (oldRollbackDir absent, destDir matches original snapshot, DB not NEW).
+        if (!oldExists && destMatchesOld && dbState != ObservedDbRestoreState.MATCHES_NEW) {
+            if (newExists && isStrictlyInside(vaultRootDir, newDir)) {
+                if (!restoreFileOps.deleteRecursively(newDir)) {
+                    return ReconcileOutcome.NeedsRecovery(
+                        entry.copy(
+                            state = RestoreJournalState.RECOVERY_REQUIRED,
+                            updatedAtMillis = nowMillis(),
+                            detail = "Pre-swap restore stopped and staging directory could not be removed."
+                        )
+                    )
+                }
+            }
+            return try {
+                restoreFileOps.syncDirectory(vaultRootDir)
+                ReconcileOutcome.CleanedPreSwap
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                ReconcileOutcome.NeedsRecovery(
+                    entry.copy(
+                        state = RestoreJournalState.RECOVERY_REQUIRED,
+                        updatedAtMillis = nowMillis(),
+                        detail = "Directory durability sync failed after pre-swap cleanup. Recovery pending.",
+                        durabilityUncertain = true
+                    )
+                )
+            }
+        }
+
+        // Cases B, C, D (pre-DB-commit): oldRollbackDir exists and matches expectedOldFiles.
+        if (oldExists && oldMatchesOld && dbState != ObservedDbRestoreState.MATCHES_NEW) {
+            // If dest already matches old AND old rollback copy also matches old (copy-fallback interrupted before delete),
+            // clean old rollback only after verifying dest matches old and syncing.
+            if (destMatchesOld) {
+                if (!restoreFileOps.deleteRecursively(oldDir)) {
+                    return ReconcileOutcome.NeedsRecovery(
+                        entry.copy(
+                            state = RestoreJournalState.RECOVERY_REQUIRED,
+                            updatedAtMillis = nowMillis(),
+                            detail = "Original vault verified, but rollback copy could not be removed."
+                        )
+                    )
+                }
+                if (newExists && isStrictlyInside(vaultRootDir, newDir)) {
+                    if (!restoreFileOps.deleteRecursively(newDir)) {
+                        return ReconcileOutcome.NeedsRecovery(
+                            entry.copy(
+                                state = RestoreJournalState.RECOVERY_REQUIRED,
+                                updatedAtMillis = nowMillis(),
+                                detail = "Original vault verified, but staging directory could not be removed."
+                            )
+                        )
+                    }
+                }
+                return try {
+                    restoreFileOps.syncDirectory(vaultRootDir)
+                    ReconcileOutcome.RolledBack
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
+                    ReconcileOutcome.NeedsRecovery(
+                        entry.copy(
+                            state = RestoreJournalState.RECOVERY_REQUIRED,
+                            updatedAtMillis = nowMillis(),
+                            detail = "Original vault verified, but directory durability sync failed.",
+                            durabilityUncertain = true
+                        )
+                    )
+                }
+            }
+
+            // Unambiguous rollback required: dest is absent (B/C) OR dest matches new (D pre-DB-commit).
+            if (!destExists || destMatchesNew) {
+                // If DB state is ambiguous (neither definitively OLD nor NEW) while both dirs exist,
+                // never guess — preserve all directories untouched during both failure and startup recovery.
+                if (destExists && dbState == ObservedDbRestoreState.AMBIGUOUS) {
+                    return ReconcileOutcome.NeedsRecovery(
+                        entry.copy(
+                            state = RestoreJournalState.RECOVERY_REQUIRED,
+                            updatedAtMillis = nowMillis(),
+                            detail = "Database state could not be confirmed after interruption; all directories preserved."
+                        )
+                    )
+                }
+                val rollbackResult = RestoreDirectoryVerifier.restoreRollbackDirectoryVerified(
+                    vaultRootDir = vaultRootDir,
+                    oldRollbackDir = oldDir,
+                    destProfileDir = destDir,
+                    expectedOldFiles = entry.expectedOldFiles,
+                    fileOps = restoreFileOps
+                )
+                if (rollbackResult.isFailure) {
+                    return ReconcileOutcome.NeedsRecovery(
+                        entry.copy(
+                            state = RestoreJournalState.RECOVERY_REQUIRED,
+                            updatedAtMillis = nowMillis(),
+                            detail = rollbackResult.exceptionOrNull()?.message
+                                ?: "Verified rollback failed; original rollback directory preserved untouched."
+                        )
+                    )
+                }
+                if (newExists && isStrictlyInside(vaultRootDir, newDir)) {
+                    if (!restoreFileOps.deleteRecursively(newDir)) {
+                        return ReconcileOutcome.NeedsRecovery(
+                            entry.copy(
+                                state = RestoreJournalState.RECOVERY_REQUIRED,
+                                updatedAtMillis = nowMillis(),
+                                detail = "Original vault restored and verified, but staging directory could not be removed."
+                            )
+                        )
+                    }
+                    try {
+                        restoreFileOps.syncDirectory(vaultRootDir)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Exception) {
+                        return ReconcileOutcome.NeedsRecovery(
+                            entry.copy(
+                                state = RestoreJournalState.RECOVERY_REQUIRED,
+                                updatedAtMillis = nowMillis(),
+                                detail = "Original vault restored, but directory durability sync failed.",
+                                durabilityUncertain = true
+                            )
+                        )
+                    }
+                }
+                return ReconcileOutcome.RolledBack
+            }
+        }
+
+        // Everything else is ambiguous (e.g., dest has unknown contents, rollback missing/corrupt, DB ambiguous).
+        return ReconcileOutcome.NeedsRecovery(
+            entry.copy(
+                state = RestoreJournalState.RECOVERY_REQUIRED,
+                updatedAtMillis = nowMillis(),
+                detail = "Ambiguous vault state detected after interrupted restore; all directories preserved untouched."
+            )
+        )
+    }
+
+    private suspend fun handleRestoreFailureRecovery(
         entry: RestoreJournalEntry?,
-        dbCommitted: Boolean,
-        oldMovedToRollback: Boolean,
-        newMovedToDest: Boolean,
         hadExistingDir: Boolean,
         oldRollbackDir: File?,
         newStageDir: File?,
         destProfileDir: File?,
-        expectedOldFiles: List<RestoreExpectedFile>,
         causeMessage: String
-    ): Boolean {
-        if (entry == null) return false
-
-        // If the DB transaction already committed, never roll back files alone (that would create split-brain).
-        if (dbCommitted) {
-            val recoveryEntry = entry.copy(
-                state = RestoreJournalState.RECOVERY_REQUIRED,
-                updatedAtMillis = nowMillis(),
-                detail = "Restore interrupted after database commit ($causeMessage); recovery artifacts preserved."
+    ) {
+        if (entry == null) return
+        val activeDest = destProfileDir
+        val activeNew = newStageDir
+        if (activeDest == null || activeNew == null) {
+            tryPersistRecoveryState(
+                entry.copy(
+                    state = RestoreJournalState.RECOVERY_REQUIRED,
+                    updatedAtMillis = nowMillis(),
+                    detail = "Restore directories unavailable after interruption; recovery required."
+                )
             )
-            tryPersistRecoveryState(recoveryEntry)
-            return true
+            return
         }
 
-        // Pre-swap failure (original directory untouched): clean incomplete newStageDir and clear journal.
-        if (!oldMovedToRollback && !newMovedToDest) {
-            val stageCleaned = newStageDir == null ||
-                !newStageDir.exists() ||
-                (isStrictlyInside(vaultRootDir, newStageDir) && runCatching { restoreFileOps.deleteRecursively(newStageDir) }.getOrDefault(false))
-            if (stageCleaned) {
-                runCatching { restoreFileOps.syncDirectory(vaultRootDir) }
+        // Always inspect actual filesystem + Room DB state rather than trusting stale booleans.
+        val normalizedEntry = entry.copy(
+            hadExistingDir = hadExistingDir,
+            oldRollbackDirName = if (hadExistingDir) oldRollbackDir?.name ?: entry.oldRollbackDirName else null
+        )
+        val outcome = reconcileRestoreEntry(
+            entry = normalizedEntry,
+            destDir = activeDest,
+            newDir = activeNew,
+            oldDir = oldRollbackDir,
+            isInProcessFailure = true
+        )
+        val hasActiveDurabilityWarning = synchronized(restoreJournalLock) {
+            inMemoryRestoreWarnings.any {
+                it.durabilityUncertain &&
+                    it.profileId == normalizedEntry.profileId &&
+                    it.backupId == normalizedEntry.backupId
+            }
+        }
+        when (outcome) {
+            ReconcileOutcome.Committed -> {
+                if (hasActiveDurabilityWarning) {
+                    return
+                }
+                val committed = normalizedEntry.copy(
+                    state = RestoreJournalState.RESTORE_COMMITTED,
+                    updatedAtMillis = nowMillis()
+                )
                 try {
-                    removeRestoreJournalEntry(entry.profileId, entry.backupId)
+                    persistRestoreJournalEntry(committed)
+                    removeRestoreJournalEntry(committed.profileId, committed.backupId)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    recordInMemoryRestoreWarning(
+                        committed.copy(
+                            state = RestoreJournalState.RECOVERY_REQUIRED,
+                            detail = "Restore committed, but journal finalization failed; recovery pending.",
+                            durabilityUncertain = true
+                        )
+                    )
+                }
+            }
+            ReconcileOutcome.RolledBack -> {
+                val completed = normalizedEntry.copy(
+                    state = RestoreJournalState.ROLLBACK_COMPLETED,
+                    updatedAtMillis = nowMillis(),
+                    detail = "Original vault restored and verified."
+                )
+                try {
+                    persistRestoreJournalEntry(completed)
+                    removeRestoreJournalEntry(completed.profileId, completed.backupId)
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (_: Exception) {
-                    // Keep journal visible; startup recovery will clean it.
+                    recordInMemoryRestoreWarning(
+                        completed.copy(
+                            state = RestoreJournalState.RECOVERY_REQUIRED,
+                            detail = "Original vault restored, but journal finalization failed; recovery pending.",
+                            durabilityUncertain = true
+                        )
+                    )
                 }
-                return false
             }
-            val recoveryEntry = entry.copy(
-                state = RestoreJournalState.RECOVERY_REQUIRED,
-                updatedAtMillis = nowMillis(),
-                detail = "Pre-swap restore failed and staging directory could not be removed."
-            )
-            tryPersistRecoveryState(recoveryEntry)
-            return true
-        }
-
-        // New-profile restore (no existing directory) that failed before DB commit.
-        if (!hadExistingDir) {
-            val destCleaned = destProfileDir == null ||
-                !destProfileDir.exists() ||
-                (isStrictlyInside(vaultRootDir, destProfileDir) && runCatching { restoreFileOps.deleteRecursively(destProfileDir) }.getOrDefault(false))
-            val stageCleaned = newStageDir == null ||
-                !newStageDir.exists() ||
-                (isStrictlyInside(vaultRootDir, newStageDir) && runCatching { restoreFileOps.deleteRecursively(newStageDir) }.getOrDefault(false))
-            if (destCleaned && stageCleaned) {
-                runCatching { restoreFileOps.syncDirectory(vaultRootDir) }
-                runCatching { removeRestoreJournalEntry(entry.profileId, entry.backupId) }
-                return false
+            ReconcileOutcome.CleanedPreSwap -> {
+                if (hasActiveDurabilityWarning) {
+                    return
+                }
+                try {
+                    removeRestoreJournalEntry(normalizedEntry.profileId, normalizedEntry.backupId)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
+                    recordInMemoryRestoreWarning(
+                        normalizedEntry.copy(
+                            state = RestoreJournalState.RECOVERY_REQUIRED,
+                            detail = "Restore cancelled before swap, but journal removal failed; recovery pending.",
+                            durabilityUncertain = true
+                        )
+                    )
+                }
             }
-            val recoveryEntry = entry.copy(
-                state = RestoreJournalState.RECOVERY_REQUIRED,
-                updatedAtMillis = nowMillis(),
-                detail = "New-profile restore failed and temporary vault directory could not be cleaned."
-            )
-            tryPersistRecoveryState(recoveryEntry)
-            return true
-        }
-
-        // Existing profile was moved to oldRollbackDir (or new files were placed): perform verified rollback.
-        val activeOld = oldRollbackDir
-        val activeDest = destProfileDir
-        if (activeOld == null || activeDest == null) {
-            val recoveryEntry = entry.copy(
-                state = RestoreJournalState.RECOVERY_REQUIRED,
-                updatedAtMillis = nowMillis(),
-                detail = "Rollback directories unavailable; recovery required."
-            )
-            tryPersistRecoveryState(recoveryEntry)
-            return true
-        }
-
-        val rollbackRequiredEntry = entry.copy(
-            state = RestoreJournalState.ROLLBACK_REQUIRED,
-            updatedAtMillis = nowMillis(),
-            detail = "Rollback required after restore interruption."
-        )
-        tryPersistRecoveryState(rollbackRequiredEntry)
-
-        // If activeOld was never moved (e.g., rename failed before OLD_DATA_STAGED), verify activeDest is still original.
-        if (!oldMovedToRollback && RestoreDirectoryVerifier.verifyDirectoryMatchesSnapshot(activeDest, expectedOldFiles)) {
-            if (newStageDir != null && newStageDir.exists() && isStrictlyInside(vaultRootDir, newStageDir)) {
-                runCatching { restoreFileOps.deleteRecursively(newStageDir) }
+            is ReconcileOutcome.NeedsRecovery -> {
+                tryPersistRecoveryState(outcome.entry)
             }
-            runCatching { removeRestoreJournalEntry(entry.profileId, entry.backupId) }
-            return false
-        }
-
-        val rollbackResult = RestoreDirectoryVerifier.restoreRollbackDirectoryVerified(
-            vaultRootDir = vaultRootDir,
-            oldRollbackDir = activeOld,
-            destProfileDir = activeDest,
-            expectedOldFiles = expectedOldFiles,
-            fileOps = restoreFileOps
-        )
-        return if (rollbackResult.isSuccess) {
-            if (newStageDir != null && newStageDir.exists() && isStrictlyInside(vaultRootDir, newStageDir)) {
-                runCatching { restoreFileOps.deleteRecursively(newStageDir) }
-                runCatching { restoreFileOps.syncDirectory(vaultRootDir) }
-            }
-            val completedEntry = rollbackRequiredEntry.copy(
-                state = RestoreJournalState.ROLLBACK_COMPLETED,
-                updatedAtMillis = nowMillis(),
-                detail = "Original vault restored and verified."
-            )
-            try {
-                persistRestoreJournalEntry(completedEntry)
-                removeRestoreJournalEntry(entry.profileId, entry.backupId)
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (_: Exception) {
-                // Keep completed entry visible until next startup recovery clears it cleanly.
-            }
-            false
-        } else {
-            val recoveryEntry = rollbackRequiredEntry.copy(
-                state = RestoreJournalState.RECOVERY_REQUIRED,
-                updatedAtMillis = nowMillis(),
-                detail = rollbackResult.exceptionOrNull()?.message
-                    ?: "Verified rollback failed; original rollback directory preserved untouched."
-            )
-            tryPersistRecoveryState(recoveryEntry)
-            true
         }
     }
 

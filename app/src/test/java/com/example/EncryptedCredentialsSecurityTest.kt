@@ -90,7 +90,9 @@ class EncryptedCredentialsSecurityTest {
             documentDao = db.documentDao(),
             keyManager = keyManager,
             vaultRootDir = File(tempRoot, "encrypted_vault"),
-            viewerCacheDir = File(tempRoot, "secure_viewer_cache")
+            viewerCacheDir = File(tempRoot, "secure_viewer_cache"),
+            onDeleteBiometricKey = { com.example.security.BiometricKeyDeletionResult.AlreadyAbsent },
+            journalDirectorySyncer = {}
         )
         credRepo = EncryptedCredentialRepository(
             credentialDao = db.credentialDao(),

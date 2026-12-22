@@ -10,11 +10,14 @@ import android.system.OsConstants
 import android.util.Base64
 import androidx.room.withTransaction
 import com.example.backup.BackupCancellationResult
+import com.example.backup.BackupCrypto
 import com.example.data.local.DocumentDao
 import com.example.data.local.EncryptedDocumentEntity
 import com.example.data.local.KeyStackDatabase
 import com.example.data.local.ProfileDao
 import com.example.security.AndroidKeystoreMasterKeyCipher
+import com.example.security.BiometricKeyDeletionResult
+import com.example.security.BiometricKeyHelper
 import com.example.security.MasterKeyCipher
 import com.example.security.ProfileKeyManager
 import com.example.security.VaultCryptoEngine
@@ -31,6 +34,7 @@ import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -38,6 +42,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.coroutineContext
 import org.json.JSONObject
 
 /**
@@ -171,6 +176,7 @@ class EncryptedDocumentRepository(
     private val viewerCacheDir: File,
     private val database: KeyStackDatabase? = null,
     private val onDeleteHardwarePinKey: (String) -> Unit = {},
+    private val onDeleteBiometricKey: (String) -> BiometricKeyDeletionResult = BiometricKeyHelper::deleteBiometricKey,
     private val onCancelProfileBackups: suspend (String) -> BackupCancellationResult = {
         BackupCancellationResult(cancelled = true)
     },
@@ -459,11 +465,13 @@ class EncryptedDocumentRepository(
             }
 
             // 8. Remove profile-specific biometric and hardware PIN keys AFTER DB deletion succeeds.
-            try {
-                com.example.security.BiometricKeyHelper.deleteBiometricKey(existing.profileId)
-                completedSteps += "Removed profile biometric key"
-            } catch (_: Exception) {
-                failedSteps += "Could not remove profile biometric key"
+            when (val bioDeletion = onDeleteBiometricKey(existing.profileId)) {
+                is BiometricKeyDeletionResult.Deleted ->
+                    completedSteps += "Removed profile biometric key"
+                is BiometricKeyDeletionResult.AlreadyAbsent ->
+                    completedSteps += "No profile biometric key was present"
+                is BiometricKeyDeletionResult.Failed ->
+                    failedSteps += bioDeletion.safeMessage
             }
 
             try {
@@ -662,6 +670,7 @@ class EncryptedDocumentRepository(
         val profileDir = profileStorageDir(profileId)
         var tempEncryptedFile: File? = null
         var finalEncryptedFile: File? = null
+        var finalFileInstalledByUs = false
 
         try {
             if (!isSupportedMimeType(attachment.mimeType)) {
@@ -687,14 +696,17 @@ class EncryptedDocumentRepository(
                 val inputStream = contentResolver.openInputStream(attachment.uri)
                     ?: throw IOException("Selected file is missing or permission was revoked.")
                 inputStream.use { input ->
-                    tmpFile.outputStream().use { output ->
-                        VaultCryptoEngine.encryptStream(
+                    FileOutputStream(tmpFile).use { output ->
+                        val written = VaultCryptoEngine.encryptStream(
                             keyBytes = dek,
                             input = input,
                             output = output,
                             profileId = profileId,
                             documentId = documentId
                         )
+                        output.flush()
+                        output.fd.sync()
+                        written
                     }
                 }
             }
@@ -706,11 +718,17 @@ class EncryptedDocumentRepository(
                 throw IOException("File exceeds the 100 MB import limit.")
             }
 
-            if (!tmpFile.renameTo(destFile)) {
-                // Safe fallback move inside same app-private directory
-                tmpFile.copyTo(destFile, overwrite = true)
-                tmpFile.delete()
-            }
+            val callerContext = coroutineContext
+            installEncryptedFileDurably(
+                sourceTempFile = tmpFile,
+                destFile = destFile,
+                parentDir = profileDir,
+                renamer = fileRenamer,
+                deleter = fileDeleter,
+                directorySyncer = journalDirectorySyncer,
+                checkCancelled = { callerContext.ensureActive() }
+            )
+            finalFileInstalledByUs = true
             tempEncryptedFile = null
 
             val now = System.currentTimeMillis()
@@ -730,12 +748,17 @@ class EncryptedDocumentRepository(
                 notes = notes,
                 attachment = domainAttachment
             )
-            val encryptedMetadataBytes = keyManager.withProfileKey(profileId) { dek ->
-                VaultCryptoEngine.encryptBytes(
-                    keyBytes = dek,
-                    plaintext = metadataJson.toByteArray(StandardCharsets.UTF_8),
-                    associatedData = VaultCryptoEngine.metadataAad(profileId, documentId)
-                )
+            val plaintextMetadataBytes = metadataJson.toByteArray(StandardCharsets.UTF_8)
+            val encryptedMetadataBytes = try {
+                keyManager.withProfileKey(profileId) { dek ->
+                    VaultCryptoEngine.encryptBytes(
+                        keyBytes = dek,
+                        plaintext = plaintextMetadataBytes,
+                        associatedData = VaultCryptoEngine.metadataAad(profileId, documentId)
+                    )
+                }
+            } finally {
+                plaintextMetadataBytes.fill(0)
             }
 
             val entity = EncryptedDocumentEntity(
@@ -777,12 +800,16 @@ class EncryptedDocumentRepository(
             Result.success(savedDoc)
         } catch (ce: CancellationException) {
             runCatching { tempEncryptedFile?.delete() }
-            runCatching { finalEncryptedFile?.delete() }
+            if (finalFileInstalledByUs) {
+                runCatching { finalEncryptedFile?.delete() }
+            }
             throw ce
         } catch (e: Exception) {
             // Clean up any partial/uncommitted encrypted files immediately on failure
             runCatching { tempEncryptedFile?.delete() }
-            runCatching { finalEncryptedFile?.delete() }
+            if (finalFileInstalledByUs) {
+                runCatching { finalEncryptedFile?.delete() }
+            }
             Result.failure(e)
         }
     }
@@ -812,12 +839,17 @@ class EncryptedDocumentRepository(
                 notes = notes.trim(),
                 attachment = current.attachment
             )
-            val reEncryptedBytes = keyManager.withProfileKey(profileId) { dek ->
-                VaultCryptoEngine.encryptBytes(
-                    keyBytes = dek,
-                    plaintext = metadataJson.toByteArray(StandardCharsets.UTF_8),
-                    associatedData = VaultCryptoEngine.metadataAad(profileId, documentId)
-                )
+            val plaintextMetadataBytes = metadataJson.toByteArray(StandardCharsets.UTF_8)
+            val reEncryptedBytes = try {
+                keyManager.withProfileKey(profileId) { dek ->
+                    VaultCryptoEngine.encryptBytes(
+                        keyBytes = dek,
+                        plaintext = plaintextMetadataBytes,
+                        associatedData = VaultCryptoEngine.metadataAad(profileId, documentId)
+                    )
+                }
+            } finally {
+                plaintextMetadataBytes.fill(0)
             }
             val now = System.currentTimeMillis()
             val updatedEntity = entity.copy(
@@ -1570,6 +1602,8 @@ class EncryptedDocumentRepository(
     private suspend fun decryptEntitySafely(entity: EncryptedDocumentEntity): VaultDocument {
         return try {
             decryptEntityOrThrow(entity)
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             VaultDocument(
                 id = entity.documentId,
@@ -1595,7 +1629,11 @@ class EncryptedDocumentRepository(
                 associatedData = VaultCryptoEngine.metadataAad(entity.profileId, entity.documentId)
             )
         }
-        val json = JSONObject(String(plaintextBytes, StandardCharsets.UTF_8))
+        val json = try {
+            JSONObject(String(plaintextBytes, StandardCharsets.UTF_8))
+        } finally {
+            plaintextBytes.fill(0)
+        }
         val category = runCatching { DocumentCategory.valueOf(json.optString("category")) }
             .getOrDefault(DocumentCategory.OTHER)
         val type = runCatching { DocumentType.valueOf(json.optString("type")) }
@@ -1762,6 +1800,151 @@ class EncryptedDocumentRepository(
             }
             if (syncError != null) {
                 throw syncError
+            }
+        }
+
+        /**
+         * Moves a newly encrypted [sourceTempFile] into [destFile] inside [parentDir] durably.
+         *
+         * Guarantees:
+         * - Refuses to overwrite an existing [destFile].
+         * - Primary path attempts a same-directory rename, verifies byte size, and fsyncs [parentDir].
+         * - Fallback copy path stages into a sibling `.copytmp`, checks cancellation per chunk,
+         *   flushes and fsyncs the staged file, verifies exact byte size and SHA-256 checksum,
+         *   moves into [destFile] without overwriting, re-verifies size and SHA-256, and fsyncs
+         *   [parentDir] BEFORE deleting [sourceTempFile].
+         * - On any partial copy, checksum mismatch, sync failure, or [CancellationException],
+         *   [sourceTempFile] is preserved intact and only temporary staged artifacts are cleaned up.
+         */
+        internal fun installEncryptedFileDurably(
+            sourceTempFile: File,
+            destFile: File,
+            parentDir: File,
+            renamer: (File, File) -> Boolean = { src, dst -> src.renameTo(dst) },
+            deleter: (File) -> Boolean = { file -> file.delete() },
+            directorySyncer: (File) -> Unit = ::syncDirectoryOrThrow,
+            fileSyncer: (FileOutputStream) -> Unit = { output ->
+                output.flush()
+                output.fd.sync()
+            },
+            checksumCalculator: (File) -> String = { file -> BackupCrypto.sha256Hex(file) },
+            fileCopier: (
+                source: File,
+                target: File,
+                syncer: (FileOutputStream) -> Unit,
+                checkCancelled: () -> Unit
+            ) -> Unit = ::copyFileDurably,
+            stagedMover: (source: File, target: File) -> Boolean = ::moveFileWithoutOverwrite,
+            checkCancelled: () -> Unit = {}
+        ) {
+            checkCancelled()
+            if (!sourceTempFile.exists() || !sourceTempFile.isFile) {
+                throw IOException("Source encrypted file is missing.")
+            }
+            if (destFile.exists()) {
+                throw IOException("Destination encrypted file already exists; refusing to overwrite.")
+            }
+            val expectedSize = sourceTempFile.length()
+
+            // Primary fast path: same-directory atomic rename + size verification + dir fsync.
+            if (renamer(sourceTempFile, destFile)) {
+                if (!destFile.exists() || destFile.length() != expectedSize) {
+                    throw IOException("Renamed encrypted document failed size verification.")
+                }
+                directorySyncer(parentDir)
+                return
+            }
+
+            // Durable fallback copy path: never touch destFile directly and never delete source early.
+            val expectedSha = checksumCalculator(sourceTempFile)
+            val stagedCopy = File(parentDir, "${UUID.randomUUID()}.copytmp")
+            var movedIntoDest = false
+            try {
+                checkCancelled()
+                fileCopier(sourceTempFile, stagedCopy, fileSyncer, checkCancelled)
+                checkCancelled()
+
+                if (!stagedCopy.exists() || stagedCopy.length() != expectedSize) {
+                    throw IOException("Staged encrypted copy failed size verification.")
+                }
+                val stagedSha = checksumCalculator(stagedCopy)
+                if (!BackupCrypto.verifySha256Hex(expectedSha, stagedSha)) {
+                    throw IOException("Staged encrypted copy failed checksum verification.")
+                }
+
+                if (destFile.exists()) {
+                    throw IOException("Destination encrypted file appeared during copy; refusing to overwrite.")
+                }
+                if (!stagedMover(stagedCopy, destFile)) {
+                    throw IOException("Failed to move verified encrypted copy into destination.")
+                }
+                movedIntoDest = true
+
+                if (!destFile.exists() || destFile.length() != expectedSize) {
+                    throw IOException("Installed encrypted document failed size verification.")
+                }
+                val destSha = checksumCalculator(destFile)
+                if (!BackupCrypto.verifySha256Hex(expectedSha, destSha)) {
+                    throw IOException("Installed encrypted document failed checksum verification.")
+                }
+
+                directorySyncer(parentDir)
+                checkCancelled()
+
+                // Only remove the original source temp file AFTER verification and directory sync succeed.
+                if (sourceTempFile.exists()) {
+                    runCatching { deleter(sourceTempFile) }
+                }
+            } catch (ce: CancellationException) {
+                runCatching { if (stagedCopy.exists()) deleter(stagedCopy) }
+                if (movedIntoDest && sourceTempFile.exists()) {
+                    runCatching { if (destFile.exists()) deleter(destFile) }
+                }
+                throw ce
+            } catch (t: Throwable) {
+                runCatching { if (stagedCopy.exists()) deleter(stagedCopy) }
+                if (movedIntoDest && sourceTempFile.exists()) {
+                    runCatching { if (destFile.exists()) deleter(destFile) }
+                }
+                throw t
+            }
+        }
+
+        private fun copyFileDurably(
+            source: File,
+            target: File,
+            fileSyncer: (FileOutputStream) -> Unit,
+            checkCancelled: () -> Unit
+        ) {
+            source.inputStream().use { input ->
+                FileOutputStream(target).use { output ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        checkCancelled()
+                        val read = input.read(buffer)
+                        if (read <= 0) break
+                        output.write(buffer, 0, read)
+                    }
+                    fileSyncer(output)
+                }
+            }
+        }
+
+        private fun moveFileWithoutOverwrite(source: File, target: File): Boolean {
+            if (target.exists()) return false
+            return if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                try {
+                    Files.move(
+                        source.toPath(),
+                        target.toPath(),
+                        StandardCopyOption.ATOMIC_MOVE
+                    )
+                    true
+                } catch (_: Exception) {
+                    if (!target.exists()) source.renameTo(target) else false
+                }
+            } else {
+                source.renameTo(target)
             }
         }
 

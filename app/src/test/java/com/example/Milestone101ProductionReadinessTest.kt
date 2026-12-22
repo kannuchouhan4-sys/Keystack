@@ -409,13 +409,21 @@ class Milestone101ProductionReadinessTest {
             hadExistingDir = false
         )
 
-        // Case D: RESTORE_COMMITTED leftover entry -> cleans journal entry
+        // Case D: RESTORE_COMMITTED leftover entry with positively verified destination + Room DB -> cleans journal entry
+        val (profD, _, fileD) = setupProfileWithEncryptedDoc(docId = "doc_d", fileName = "d.enc", plaintext = "done-d")
+        val destD = fileD.parentFile!!
+        val profileRowD = db.profileDao().getProfileById(profD)!!
+        val snapD = listOf(RestoreExpectedFile(fileD.name, fileD.length(), BackupCrypto.sha256Hex(fileD)))
         val entryD = RestoreJournalEntry(
-            profileId = "prof_d",
+            profileId = profD,
             backupId = "bkp_d",
             state = RestoreJournalState.RESTORE_COMMITTED,
-            destProfileDirName = "prof_d",
-            newStageDirName = "${RestoreJournalConstants.NEW_STAGE_PREFIX}prof_d_1"
+            destProfileDirName = destD.name,
+            newStageDirName = "${RestoreJournalConstants.NEW_STAGE_PREFIX}${profD}_1",
+            expectedNewFiles = snapD,
+            expectedNewDocFileNames = listOf(fileD.name),
+            expectedNewCredCount = 0,
+            expectedNewProfileLastActiveMillis = profileRowD.lastActiveAtMillis
         )
 
         File(vaultRoot, RestoreJournalConstants.JOURNAL_FILE_NAME)

@@ -1123,23 +1123,6 @@ fun AppNavigation(
                     profiles = profileSummaries,
                     activeProfileId = activeProfileId,
                     themeMode = themeMode,
-                    onCreateNewProfileClick = {
-                        registrationViewModel.resetFlow()
-                        navController.navigate(AppRoutes.CREATE_PROFILE) { launchSingleTop = true }
-                    },
-                    onSwitchProfileClick = { targetId ->
-                        vaultViewModel.selectProfileForUnlock(targetId)
-                        navigateToUnlockRoot()
-                    },
-                    onDeleteProfile = { id ->
-                        vaultViewModel.deleteProfile(id) {
-                            if (profileSummaries.size <= 1) {
-                                navigateToWelcomeRoot()
-                            } else {
-                                navigateToUnlockRoot()
-                            }
-                        }
-                    },
                     onChangeSecret = vaultViewModel::changeProfileSecret,
                     onEnableBiometricClick = { onResult ->
                         val activity = context.findHostActivity() as? FragmentActivity
@@ -1149,7 +1132,9 @@ fun AppNavigation(
                             vaultViewModel.enrollBiometricForActiveProfile(activity, onResult)
                         }
                     },
-                    onDisableBiometricClick = { vaultViewModel.disableBiometricForActiveProfile() },
+                    onDisableBiometricClick = { onResult ->
+                        vaultViewModel.disableBiometricForActiveProfile(onResult)
+                    },
                     onRegenerateRecoveryKeyClick = { onError ->
                         vaultViewModel.rotateRecoveryKey(
                             onSuccess = {
@@ -1227,11 +1212,14 @@ fun AppNavigation(
                     onRenameActiveProfile = vaultViewModel::renameActiveProfile,
                     onSwitchProfileClick = { targetId ->
                         loginViewModel.clearUnlockSecret()
-                        vaultViewModel.switchProfile(targetId)
-                        vaultViewModel.selectProfileForUnlock(targetId)
+                        loginViewModel.clearOtp()
+                        authViewModel.clearOtp()
+                        registrationViewModel.clearSecrets()
+                        vaultViewModel.switchProfileForUnlock(targetId)
                         navigateToUnlockRoot()
                     },
                     onDeleteProfileWithReauth = { profileId, confirmText, expectedText, secret, onResult ->
+                        val remainingCount = latestProfiles.count { it.profileId != profileId }
                         vaultViewModel.deleteProfileWithReauth(
                             profileId = profileId,
                             confirmationInput = confirmText,
@@ -1240,9 +1228,17 @@ fun AppNavigation(
                         ) { result ->
                             onResult(result)
                             if (result is com.example.domain.vault.ProfileDeletionResult.Success &&
-                                profileId == activeProfileId
+                                (profileId == activeProfileId || remainingCount == 0)
                             ) {
-                                navigateToUnlockRoot()
+                                loginViewModel.clearUnlockSecret()
+                                loginViewModel.clearOtp()
+                                authViewModel.clearOtp()
+                                registrationViewModel.clearSecrets()
+                                if (remainingCount == 0) {
+                                    navigateToWelcomeRoot()
+                                } else {
+                                    navigateToUnlockRoot()
+                                }
                             }
                         }
                     }

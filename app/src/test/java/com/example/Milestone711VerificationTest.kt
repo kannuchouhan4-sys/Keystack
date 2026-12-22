@@ -439,7 +439,9 @@ class Milestone711VerificationTest {
             keyManager = keyManager,
             vaultRootDir = vaultDir,
             viewerCacheDir = File(dir, "viewer_cache"),
-            onDeleteHardwarePinKey = { hwCipher.deleteKey(it) }
+            onDeleteHardwarePinKey = { hwCipher.deleteKey(it) },
+            onDeleteBiometricKey = { com.example.security.BiometricKeyDeletionResult.AlreadyAbsent },
+            journalDirectorySyncer = {}
         )
         val credRepo = EncryptedCredentialRepository(
             credentialDao = db.credentialDao(),

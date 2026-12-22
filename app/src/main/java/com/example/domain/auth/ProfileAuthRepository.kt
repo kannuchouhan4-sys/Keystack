@@ -3,6 +3,7 @@ package com.example.domain.auth
 import android.util.Base64
 import com.example.data.local.ProfileDao
 import com.example.data.local.ProfileEntity
+import com.example.security.BiometricKeyDeletionResult
 import com.example.security.BiometricKeyHelper
 import com.example.security.HardwareSecurityLevel
 import com.example.security.PinHardwareKeyCipher
@@ -32,6 +33,12 @@ enum class AutoLockTimeout(val seconds: Int, val label: String) {
         fun fromSeconds(seconds: Int): AutoLockTimeout =
             entries.firstOrNull { it.seconds == seconds } ?: IMMEDIATELY
     }
+}
+
+sealed interface BiometricDisableResult {
+    data object Disabled : BiometricDisableResult
+    data class KeystoreCleanupFailed(val safeMessage: String) : BiometricDisableResult
+    data class DatabaseUpdateFailed(val safeMessage: String) : BiometricDisableResult
 }
 
 data class RegisteredProfileDetails(
@@ -555,13 +562,40 @@ class ProfileAuthRepository(
         profileDao.updateRecoveryVerified(profileId, verified)
     }
 
-    suspend fun enableBiometricEnvelope(profileId: String, envelopeJson: String) = withContext(Dispatchers.IO) {
-        profileDao.updateBiometricState(profileId, enabled = true, envelope = envelopeJson)
-    }
+    suspend fun enableBiometricEnvelope(profileId: String, envelopeJson: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            try {
+                profileDao.updateBiometricState(profileId, enabled = true, envelope = envelopeJson)
+                Result.success(Unit)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
 
-    suspend fun disableBiometric(profileId: String) = withContext(Dispatchers.IO) {
-        BiometricKeyHelper.deleteBiometricKey(profileId)
-        profileDao.updateBiometricState(profileId, enabled = false, envelope = null)
+    /**
+     * Removes the profile's Keystore biometric key and clears the database enrollment ONLY after
+     * Keystore removal is confirmed. Never clears DB state to pretend Keystore deletion succeeded.
+     */
+    suspend fun disableBiometric(profileId: String): BiometricDisableResult = withContext(Dispatchers.IO) {
+        when (val deletion = BiometricKeyHelper.deleteBiometricKey(profileId)) {
+            is BiometricKeyDeletionResult.Failed ->
+                BiometricDisableResult.KeystoreCleanupFailed(deletion.safeMessage)
+            is BiometricKeyDeletionResult.Deleted,
+            is BiometricKeyDeletionResult.AlreadyAbsent -> {
+                try {
+                    profileDao.updateBiometricState(profileId, enabled = false, envelope = null)
+                    BiometricDisableResult.Disabled
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
+                    BiometricDisableResult.DatabaseUpdateFailed(
+                        "Biometric key was removed from device Keystore, but profile settings could not be updated. Retry disabling biometrics to finish syncing; your PIN or password still works."
+                    )
+                }
+            }
+        }
     }
 
     fun deleteHardwarePinKey(profileId: String) {

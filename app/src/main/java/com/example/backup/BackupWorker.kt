@@ -176,7 +176,10 @@ class BackupScheduler(
             } catch (e: Exception) {
                 BackupCancellationResult(
                     cancelled = false,
-                    errorMessage = e.message ?: "Failed to cancel and verify scheduled backup work."
+                    errorMessage = BackupErrorSanitizer.sanitizeThrowable(
+                        e,
+                        fallback = "Failed to cancel and verify scheduled backup work."
+                    )
                 )
             }
         }
@@ -367,14 +370,23 @@ class BackupWorker(
                 deps.stateRepository.markNeedsReauth(
                     profileId = profileId,
                     category = BackupErrorCategory.AUTH_REVOKED,
-                    message = authOutcome.message,
+                    message = BackupErrorSanitizer.sanitizeMessage(
+                        authOutcome.message,
+                        "Google Drive access was revoked. Please reconnect."
+                    ),
                     keepAuthGrantedFlag = false
                 )
                 deps.notifier.notifyNeedsReauth(profileId)
                 return Result.success()
             }
             is DriveAuthOutcome.NetworkUnavailable -> {
-                deps.stateRepository.markWaitingForNetwork(profileId, authOutcome.message)
+                deps.stateRepository.markWaitingForNetwork(
+                    profileId,
+                    BackupErrorSanitizer.sanitizeMessage(
+                        authOutcome.message,
+                        "Network unavailable. Check your connection and try again."
+                    )
+                )
                 deps.notifier.notifyWaitingForNetwork(profileId)
                 return if (runAttemptCount < BackupScheduler.MAX_RETRY_ATTEMPTS) {
                     Result.retry()
@@ -386,7 +398,10 @@ class BackupWorker(
                 return handleTransientOrTerminalFailure(
                     profileId = profileId,
                     category = BackupErrorCategory.AUTH_EXPIRED,
-                    message = authOutcome.message,
+                    message = BackupErrorSanitizer.sanitizeMessage(
+                        authOutcome.message,
+                        "Google Drive authorization could not be completed."
+                    ),
                     allowRetry = runAttemptCount < BackupScheduler.MAX_RETRY_ATTEMPTS
                 )
             }
@@ -424,7 +439,10 @@ class BackupWorker(
                         deps.stateRepository.markNeedsReauth(
                             profileId = profileId,
                             category = BackupErrorCategory.AUTH_EXPIRED,
-                            message = error.message ?: "Google Drive authorization expired. Please reconnect.",
+                            message = BackupErrorSanitizer.sanitizeThrowable(
+                                error,
+                                "Google Drive authorization expired. Please reconnect."
+                            ),
                             keepAuthGrantedFlag = state.driveAuthPreviouslyGranted
                         )
                         deps.notifier.notifyNeedsReauth(profileId)
@@ -455,14 +473,11 @@ class BackupWorker(
                     else -> {
                         handleTransientOrTerminalFailure(
                             profileId = profileId,
-                            category = if (error.message?.contains("integrity", ignoreCase = true) == true ||
-                                error.message?.contains("mismatch", ignoreCase = true) == true
-                            ) {
-                                BackupErrorCategory.INTEGRITY
-                            } else {
-                                BackupErrorCategory.INTERRUPTED
-                            },
-                            message = error.message ?: "Encrypted backup could not be completed.",
+                            category = BackupErrorSanitizer.classifyBackupError(error),
+                            message = BackupErrorSanitizer.sanitizeThrowable(
+                                error,
+                                "Encrypted backup could not be completed."
+                            ),
                             allowRetry = false
                         )
                     }

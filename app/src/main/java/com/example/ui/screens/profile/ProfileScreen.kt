@@ -21,9 +21,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Logout
-import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.CloudUpload
-import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Fingerprint
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Key
@@ -110,9 +108,6 @@ fun ProfileScreen(
     profiles: List<ProfileSecuritySummary>,
     activeProfileId: String,
     themeMode: AppThemeMode,
-    onCreateNewProfileClick: () -> Unit,
-    onSwitchProfileClick: (String) -> Unit,
-    onDeleteProfile: (String) -> Unit,
     onChangeSecret: (
         currentSecret: String,
         newMethod: ProfileSecurityMethod,
@@ -120,7 +115,7 @@ fun ProfileScreen(
         onResult: (Boolean, String) -> Unit
     ) -> Unit,
     onEnableBiometricClick: (onResult: (Boolean, String) -> Unit) -> Unit,
-    onDisableBiometricClick: () -> Unit,
+    onDisableBiometricClick: (onResult: (Boolean, String) -> Unit) -> Unit,
     onRegenerateRecoveryKeyClick: (onError: (String) -> Unit) -> Unit,
     onSelectAutoLockTimeout: (AutoLockTimeout) -> Unit,
     onLockNowClick: () -> Unit,
@@ -140,12 +135,10 @@ fun ProfileScreen(
     var showQuickAddSheet by rememberSaveable { mutableStateOf(false) }
     var showAboutDialog by rememberSaveable { mutableStateOf(false) }
     var showSecurityDialog by rememberSaveable { mutableStateOf(false) }
-    var showProfilesSheet by rememberSaveable { mutableStateOf(false) }
     var showChangeSecretSheet by rememberSaveable { mutableStateOf(false) }
     var showAutoLockSheet by rememberSaveable { mutableStateOf(false) }
     var showRegenerateDialog by rememberSaveable { mutableStateOf(false) }
     var showSignOutAccountDialog by rememberSaveable { mutableStateOf(false) }
-    var profileToDelete by rememberSaveable { mutableStateOf<String?>(null) }
     var securityFeedback by remember { mutableStateOf<String?>(null) }
 
     val biometricAvailability = remember(context) { BiometricKeyHelper.checkAvailability(context) }
@@ -365,8 +358,9 @@ fun ProfileScreen(
                                             securityFeedback = message
                                         }
                                     } else {
-                                        onDisableBiometricClick()
-                                        securityFeedback = "Biometric unlock disabled."
+                                        onDisableBiometricClick { _, message ->
+                                            securityFeedback = message
+                                        }
                                     }
                                 },
                                 modifier = Modifier.testTag("profile_biometric_switch")
@@ -434,7 +428,7 @@ fun ProfileScreen(
                         ProfileMenuRow(
                             icon = Icons.Outlined.Info,
                             title = "About KeyStack",
-                            subtitle = "Milestone 9 · Account & profile management",
+                            subtitle = "Encrypted local vault & optional cloud backup",
                             onClick = { showAboutDialog = true },
                             modifier = Modifier.testTag("profile_about_button")
                         )
@@ -520,25 +514,6 @@ fun ProfileScreen(
         )
     }
 
-    if (showProfilesSheet) {
-        LocalProfilesSheet(
-            profiles = profiles,
-            activeProfileId = activeProfileId,
-            onCreateNewProfileClick = {
-                showProfilesSheet = false
-                onCreateNewProfileClick()
-            },
-            onSwitchProfile = {
-                showProfilesSheet = false
-                onSwitchProfileClick(it)
-            },
-            onRequestDeleteProfile = { id ->
-                profileToDelete = id
-            },
-            onDismiss = { showProfilesSheet = false }
-        )
-    }
-
     if (showChangeSecretSheet) {
         ChangeSecretSheet(
             onDismiss = { showChangeSecretSheet = false },
@@ -588,32 +563,6 @@ fun ProfileScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showRegenerateDialog = false }) { Text("Cancel") }
-            }
-        )
-    }
-
-    if (profileToDelete != null) {
-        val target = profiles.firstOrNull { it.profileId == profileToDelete }
-        AlertDialog(
-            onDismissRequest = { profileToDelete = null },
-            containerColor = MaterialTheme.colorScheme.surface,
-            title = { Text("Delete profile \"${target?.displayLabel.orEmpty()}\"?") },
-            text = {
-                Text("This permanently removes that profile's encryption envelopes, biometric key, and all encrypted documents and credentials scoped to it. Other profiles are unaffected.")
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        val id = profileToDelete
-                        profileToDelete = null
-                        if (id != null) onDeleteProfile(id)
-                    }
-                ) {
-                    Text("Delete", color = VaultTheme.colors.error)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { profileToDelete = null }) { Text("Cancel") }
             }
         )
     }
@@ -673,7 +622,7 @@ fun ProfileScreen(
             containerColor = MaterialTheme.colorScheme.surface,
             title = { Text("About KeyStack") },
             text = {
-                Text("KeyStack Milestone 8 combines Supabase Email OTP account authentication (kept strictly separate from vault encryption) with hardware-bound local profile authentication, offline recovery keys, optional hardware biometric unlock, encrypted local document/credential vaults, and zero-plaintext encrypted Google Drive backups.")
+                Text("KeyStack combines optional email OTP account authentication (kept strictly separate from vault encryption) with hardware-bound local profile authentication, offline recovery keys, optional hardware biometric unlock, encrypted local document and credential vaults, and zero-plaintext encrypted Google Drive backups.")
             },
             confirmButton = {
                 TextButton(onClick = { showAboutDialog = false }) { Text("Close") }
@@ -910,126 +859,6 @@ private fun AutoLockTimeoutSheet(
                     }
                 }
             }
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun LocalProfilesSheet(
-    profiles: List<ProfileSecuritySummary>,
-    activeProfileId: String,
-    onCreateNewProfileClick: () -> Unit,
-    onSwitchProfile: (String) -> Unit,
-    onRequestDeleteProfile: (String) -> Unit,
-    onDismiss: () -> Unit
-) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = MaterialTheme.colorScheme.surface,
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        shape = VaultShapes.LargeSurface
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = VaultSpacing.Xl)
-                .padding(bottom = VaultSpacing.Xxl)
-        ) {
-            Text(
-                text = "Isolated Local Profiles",
-                style = MaterialTheme.typography.headlineSmall,
-                color = MaterialTheme.colorScheme.onSurface
-            )
-            Text(
-                text = "Switching profiles locks the current vault immediately and requires unlocking the selected profile.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Spacer(modifier = Modifier.height(VaultSpacing.Md))
-
-            profiles.forEach { profile ->
-                val isActive = profile.profileId == activeProfileId
-                Surface(
-                    onClick = { onSwitchProfile(profile.profileId) },
-                    shape = RoundedCornerShape(16.dp),
-                    color = if (isActive) VaultTheme.colors.accentSoftContainer else Color.Transparent,
-                    border = BorderStroke(
-                        1.dp,
-                        if (isActive) MaterialTheme.colorScheme.primary else VaultTheme.colors.border
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 4.dp)
-                        .testTag("profile_row_${profile.profileId}")
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                            Icon(
-                                imageVector = Icons.Outlined.PersonOutline,
-                                contentDescription = null,
-                                tint = if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Column {
-                                Text(
-                                    text = profile.displayLabel,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                Text(
-                                    text = if (profile.isSecurityConfigured) {
-                                        if (profile.securityMethod == ProfileSecurityMethod.PIN) "PIN protected" else "Password protected"
-                                    } else {
-                                        "Needs security setup"
-                                    },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            if (isActive) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Check,
-                                    contentDescription = "Active profile",
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-                            if (profiles.size > 1) {
-                                IconButton(onClick = { onRequestDeleteProfile(profile.profileId) }) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.DeleteOutline,
-                                        contentDescription = "Delete profile ${profile.displayLabel}",
-                                        tint = VaultTheme.colors.error,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(VaultSpacing.Lg))
-            VaultButton(
-                text = "Create New Secured Profile",
-                leadingIcon = Icons.Outlined.Add,
-                onClick = onCreateNewProfileClick,
-                height = 50.dp,
-                modifier = Modifier.testTag("create_profile_submit_button")
-            )
         }
     }
 }

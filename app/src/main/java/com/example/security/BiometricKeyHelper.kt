@@ -23,6 +23,15 @@ sealed interface BiometricAvailability {
     data class Unavailable(val reason: String) : BiometricAvailability
 }
 
+sealed interface BiometricKeyDeletionResult {
+    data object Deleted : BiometricKeyDeletionResult
+    data object AlreadyAbsent : BiometricKeyDeletionResult
+    data class Failed(val safeMessage: String) : BiometricKeyDeletionResult
+
+    val isConfirmedRemoved: Boolean
+        get() = this is Deleted || this is AlreadyAbsent
+}
+
 /**
  * Hardware-gated biometric DEK protection using Android Keystore + AndroidX BiometricPrompt
  * `CryptoObject`. Never simulates biometric authentication.
@@ -34,6 +43,67 @@ object BiometricKeyHelper {
     private const val AES_GCM = "AES/GCM/NoPadding"
     private const val GCM_TAG_BITS = 128
     private const val ENVELOPE_VERSION = 1
+
+    internal const val SAFE_KEYSTORE_DELETE_FAILURE =
+        "Biometric key cleanup could not be confirmed in device Keystore. Try again or continue using your PIN/password."
+
+    internal interface BiometricKeyStoreBackend {
+        fun containsAlias(alias: String): Boolean
+        fun deleteEntry(alias: String)
+        fun getSecretKey(alias: String): SecretKey?
+        fun generateKey(alias: String): SecretKey
+    }
+
+    private object AndroidBiometricKeyStoreBackend : BiometricKeyStoreBackend {
+        private fun openKeyStore(): KeyStore =
+            KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+
+        override fun containsAlias(alias: String): Boolean =
+            openKeyStore().containsAlias(alias)
+
+        override fun deleteEntry(alias: String) {
+            openKeyStore().deleteEntry(alias)
+        }
+
+        override fun getSecretKey(alias: String): SecretKey? {
+            val entry = openKeyStore().getEntry(alias, null) as? KeyStore.SecretKeyEntry
+            return entry?.secretKey
+        }
+
+        override fun generateKey(alias: String): SecretKey {
+            val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+            val builder = KeyGenParameterSpec.Builder(
+                alias,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .setUserAuthenticationRequired(true)
+                .setInvalidatedByBiometricEnrollment(true)
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                builder.setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG)
+            } else {
+                @Suppress("DEPRECATION")
+                builder.setUserAuthenticationValidityDurationSeconds(-1)
+            }
+
+            keyGenerator.init(builder.build())
+            return keyGenerator.generateKey()
+        }
+    }
+
+    @Volatile
+    private var keyStoreBackend: BiometricKeyStoreBackend = AndroidBiometricKeyStoreBackend
+
+    internal fun installTestBackend(backend: BiometricKeyStoreBackend) {
+        keyStoreBackend = backend
+    }
+
+    internal fun resetTestBackend() {
+        keyStoreBackend = AndroidBiometricKeyStoreBackend
+    }
 
     fun checkAvailability(context: Context): BiometricAvailability {
         val manager = BiometricManager.from(context)
@@ -60,46 +130,35 @@ object BiometricKeyHelper {
 
     private fun createBiometricKey(profileId: String): SecretKey {
         val alias = keyAliasForProfile(profileId)
-        val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        if (keyStore.containsAlias(alias)) {
-            keyStore.deleteEntry(alias)
+        val deletion = deleteBiometricKey(profileId)
+        if (!deletion.isConfirmedRemoved) {
+            throw VaultCryptoException(SAFE_KEYSTORE_DELETE_FAILURE)
         }
-        val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
-        val builder = KeyGenParameterSpec.Builder(
-            alias,
-            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
-        )
-            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-            .setKeySize(256)
-            .setUserAuthenticationRequired(true)
-            .setInvalidatedByBiometricEnrollment(true)
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            builder.setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG)
-        } else {
-            @Suppress("DEPRECATION")
-            builder.setUserAuthenticationValidityDurationSeconds(-1)
-        }
-
-        keyGenerator.init(builder.build())
-        return keyGenerator.generateKey()
+        return keyStoreBackend.generateKey(alias)
     }
 
-    private fun getExistingBiometricKey(profileId: String): SecretKey? {
+    private fun getExistingBiometricKey(profileId: String): SecretKey? =
+        keyStoreBackend.getSecretKey(keyAliasForProfile(profileId))
+
+    /**
+     * Deletes the profile's biometric Keystore entry and verifies the alias is no longer present.
+     * Never silently swallows Keystore deletion failures or leaks raw exception messages.
+     */
+    fun deleteBiometricKey(profileId: String): BiometricKeyDeletionResult {
         val alias = keyAliasForProfile(profileId)
-        val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        val entry = keyStore.getEntry(alias, null) as? KeyStore.SecretKeyEntry
-        return entry?.secretKey
-    }
-
-    fun deleteBiometricKey(profileId: String) {
-        runCatching {
-            val alias = keyAliasForProfile(profileId)
-            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-            if (keyStore.containsAlias(alias)) {
-                keyStore.deleteEntry(alias)
+        return try {
+            val backend = keyStoreBackend
+            if (!backend.containsAlias(alias)) {
+                return BiometricKeyDeletionResult.AlreadyAbsent
             }
+            backend.deleteEntry(alias)
+            if (backend.containsAlias(alias)) {
+                BiometricKeyDeletionResult.Failed(SAFE_KEYSTORE_DELETE_FAILURE)
+            } else {
+                BiometricKeyDeletionResult.Deleted
+            }
+        } catch (_: Exception) {
+            BiometricKeyDeletionResult.Failed(SAFE_KEYSTORE_DELETE_FAILURE)
         }
     }
 
@@ -143,7 +202,8 @@ object BiometricKeyHelper {
         profileId: String,
         dekBytes: ByteArray,
         onSuccess: (envelopeJson: String) -> Unit,
-        onError: (String) -> Unit
+        onError: (String) -> Unit,
+        onKeyRemoved: () -> Unit = {}
     ) {
         if (dekBytes.size != 32) {
             onError("Invalid profile encryption key.")
@@ -160,9 +220,14 @@ object BiometricKeyHelper {
             Cipher.getInstance(AES_GCM).apply {
                 init(Cipher.ENCRYPT_MODE, key)
             }
-        } catch (e: Exception) {
-            deleteBiometricKey(profileId)
-            onError(e.message ?: "Unable to initialize biometric Keystore key.")
+        } catch (_: Exception) {
+            val deletion = deleteBiometricKey(profileId)
+            if (deletion.isConfirmedRemoved) {
+                onKeyRemoved()
+                onError("Unable to initialize biometric Keystore key.")
+            } else {
+                onError("Unable to initialize biometric Keystore key. $SAFE_KEYSTORE_DELETE_FAILURE")
+            }
             return
         }
 
@@ -176,8 +241,13 @@ object BiometricKeyHelper {
                     val authedCipher = result.cryptoObject?.cipher
                     if (authedCipher == null) {
                         dekCopy.fill(0)
-                        deleteBiometricKey(profileId)
-                        onError("Biometric cryptographic object was missing.")
+                        val deletion = deleteBiometricKey(profileId)
+                        if (deletion.isConfirmedRemoved) {
+                            onKeyRemoved()
+                            onError("Biometric cryptographic object was missing.")
+                        } else {
+                            onError("Biometric cryptographic object was missing. $SAFE_KEYSTORE_DELETE_FAILURE")
+                        }
                         return
                     }
                     try {
@@ -190,9 +260,14 @@ object BiometricKeyHelper {
                             put("ctB64", Base64.encodeToString(ciphertext, Base64.NO_WRAP))
                         }.toString()
                         onSuccess(envelope)
-                    } catch (e: Exception) {
-                        deleteBiometricKey(profileId)
-                        onError(e.message ?: "Failed to encrypt biometric key envelope.")
+                    } catch (_: Exception) {
+                        val deletion = deleteBiometricKey(profileId)
+                        if (deletion.isConfirmedRemoved) {
+                            onKeyRemoved()
+                            onError("Failed to encrypt biometric key envelope.")
+                        } else {
+                            onError("Failed to encrypt biometric key envelope. $SAFE_KEYSTORE_DELETE_FAILURE")
+                        }
                     } finally {
                         dekCopy.fill(0)
                     }
@@ -200,8 +275,13 @@ object BiometricKeyHelper {
 
                 override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
                     dekCopy.fill(0)
-                    deleteBiometricKey(profileId)
-                    onError(errString.toString())
+                    val deletion = deleteBiometricKey(profileId)
+                    if (deletion.isConfirmedRemoved) {
+                        onKeyRemoved()
+                        onError(errString.toString())
+                    } else {
+                        onError("${errString.toString()} $SAFE_KEYSTORE_DELETE_FAILURE")
+                    }
                 }
             }
         )
@@ -236,11 +316,13 @@ object BiometricKeyHelper {
         val (iv, ciphertext) = try {
             parseEnvelopeOrThrow(envelopeJson)
         } catch (_: Exception) {
-            deleteBiometricKey(profileId)
-            onError(
-                "Biometric envelope is corrupted and has been disabled. Unlock with your PIN or password.",
-                true
-            )
+            val deletion = deleteBiometricKey(profileId)
+            val msg = if (deletion.isConfirmedRemoved) {
+                "Biometric envelope is corrupted and has been disabled. Unlock with your PIN or password."
+            } else {
+                "Biometric envelope is corrupted. $SAFE_KEYSTORE_DELETE_FAILURE"
+            }
+            onError(msg, deletion.isConfirmedRemoved)
             return
         }
 
@@ -254,11 +336,16 @@ object BiometricKeyHelper {
                 init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
             }
         } catch (_: KeyPermanentlyInvalidatedException) {
-            deleteBiometricKey(profileId)
-            onError("Biometric enrollment changed on this device. Unlock with PIN/password and re-enable biometrics.", true)
+            val deletion = deleteBiometricKey(profileId)
+            val msg = if (deletion.isConfirmedRemoved) {
+                "Biometric enrollment changed on this device. Unlock with PIN/password and re-enable biometrics."
+            } else {
+                "Biometric enrollment changed on this device. $SAFE_KEYSTORE_DELETE_FAILURE"
+            }
+            onError(msg, true)
             return
-        } catch (e: Exception) {
-            onError(e.message ?: "Unable to start biometric unlock. Use your PIN or password.", false)
+        } catch (_: Exception) {
+            onError("Unable to start biometric unlock. Use your PIN or password.", false)
             return
         }
 
@@ -282,8 +369,8 @@ object BiometricKeyHelper {
                             return
                         }
                         onSuccess(dek)
-                    } catch (e: Exception) {
-                        onError(e.message ?: "Biometric key decryption failed. Use your PIN or password.", false)
+                    } catch (_: Exception) {
+                        onError("Biometric key decryption failed. Use your PIN or password.", false)
                     }
                 }
 

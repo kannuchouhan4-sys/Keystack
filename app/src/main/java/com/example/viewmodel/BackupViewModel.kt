@@ -8,6 +8,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.backup.AppBackupContainer
 import com.example.backup.BackupErrorCategory
+import com.example.backup.BackupErrorSanitizer
 import com.example.backup.BackupPreferences
 import com.example.backup.BackupPreferencesStore
 import com.example.backup.BackupProfileStateSummary
@@ -43,7 +44,10 @@ data class BackupUiState(
     val restoreRecoveryIssues: List<RestoreJournalEntry> = emptyList(),
     val bannerMessage: String? = null,
     val errorMessage: String? = null
-)
+) {
+    val hasBlockingRestoreRecovery: Boolean
+        get() = restoreRecoveryIssues.isNotEmpty()
+}
 
 class BackupViewModel(
     private val backupRepository: EncryptedBackupRepository,
@@ -68,14 +72,9 @@ class BackupViewModel(
         viewModelScope.launch {
             backupRepository.pendingRestoreIssues.collect { issues ->
                 _uiState.update { current ->
-                    val blocking = issues.firstOrNull { it.detail != null }
                     current.copy(
                         restoreRecoveryIssues = issues,
-                        errorMessage = if (current.errorMessage == null && blocking != null) {
-                            blocking.detail
-                        } else {
-                            current.errorMessage
-                        }
+                        bannerMessage = if (issues.isNotEmpty()) null else current.bannerMessage
                     )
                 }
             }
@@ -165,34 +164,46 @@ class BackupViewModel(
                 }
             }
             is DriveAuthOutcome.Revoked -> {
+                val safeMsg = BackupErrorSanitizer.sanitizeMessage(
+                    outcome.message,
+                    "Google Drive access was revoked. Please reconnect."
+                )
                 if (!profileIdFilter.isNullOrBlank()) {
                     stateRepository.markNeedsReauth(
                         profileId = profileIdFilter,
                         category = BackupErrorCategory.AUTH_REVOKED,
-                        message = outcome.message,
+                        message = safeMsg,
                         keepAuthGrantedFlag = false
                     )
                 }
                 _uiState.update {
                     it.copy(
-                        connectionState = DriveConnectionState.NeedsReauth(outcome.message),
-                        errorMessage = outcome.message
+                        connectionState = DriveConnectionState.NeedsReauth(safeMsg),
+                        errorMessage = safeMsg
                     )
                 }
             }
             is DriveAuthOutcome.NetworkUnavailable -> {
+                val safeMsg = BackupErrorSanitizer.sanitizeMessage(
+                    outcome.message,
+                    "Network unavailable. Check your connection and try again."
+                )
                 _uiState.update {
                     it.copy(
                         connectionState = DriveConnectionState.Disconnected,
-                        errorMessage = outcome.message
+                        errorMessage = safeMsg
                     )
                 }
             }
             is DriveAuthOutcome.Failed -> {
+                val safeMsg = BackupErrorSanitizer.sanitizeMessage(
+                    outcome.message,
+                    "Google authorization could not be completed."
+                )
                 _uiState.update {
                     it.copy(
                         connectionState = DriveConnectionState.Disconnected,
-                        errorMessage = outcome.message
+                        errorMessage = safeMsg
                     )
                 }
             }
@@ -245,6 +256,15 @@ class BackupViewModel(
 
     fun runManualBackup(profileId: String) {
         if (_uiState.value.progress.isRunning) return
+        if (_uiState.value.hasBlockingRestoreRecovery) {
+            _uiState.update {
+                it.copy(
+                    bannerMessage = null,
+                    errorMessage = BLOCKING_RECOVERY_USER_MESSAGE
+                )
+            }
+            return
+        }
         viewModelScope.launch {
             _uiState.update { it.copy(errorMessage = null, bannerMessage = null) }
             if (authProvider.getValidAccessTokenOrNull() != null) {
@@ -274,7 +294,7 @@ class BackupViewModel(
                     refreshBackups(profileId)
                 },
                 onFailure = { err ->
-                    val message = err.message ?: "Encrypted backup failed."
+                    val message = BackupErrorSanitizer.sanitizeThrowable(err, "Encrypted backup failed.")
                     when (err) {
                         is DriveUnauthorizedException -> {
                             stateRepository.markNeedsReauth(
@@ -288,17 +308,9 @@ class BackupViewModel(
                             stateRepository.markWaitingForNetwork(profileId, message)
                         }
                         else -> {
-                            val category = if (
-                                message.contains("integrity", ignoreCase = true) ||
-                                message.contains("mismatch", ignoreCase = true)
-                            ) {
-                                BackupErrorCategory.INTEGRITY
-                            } else {
-                                BackupErrorCategory.INTERRUPTED
-                            }
                             stateRepository.markFailed(
                                 profileId = profileId,
-                                category = category,
+                                category = BackupErrorSanitizer.classifyBackupError(err),
                                 message = message,
                                 keepPending = false
                             )
@@ -355,6 +367,16 @@ class BackupViewModel(
     ) {
         if (_uiState.value.progress.isRunning) {
             onError("Another backup or restore operation is already running.")
+            return
+        }
+        if (_uiState.value.hasBlockingRestoreRecovery) {
+            _uiState.update {
+                it.copy(
+                    bannerMessage = null,
+                    errorMessage = BLOCKING_RECOVERY_USER_MESSAGE
+                )
+            }
+            onError(BLOCKING_RECOVERY_USER_MESSAGE)
             return
         }
         viewModelScope.launch {
@@ -419,7 +441,7 @@ class BackupViewModel(
         fallback: String,
         profileIdFilter: String?
     ): String {
-        val message = err.message ?: fallback
+        val message = BackupErrorSanitizer.sanitizeThrowable(err, fallback)
         if (err is DriveUnauthorizedException) {
             authProvider.clearToken()
             if (!profileIdFilter.isNullOrBlank()) {
@@ -445,6 +467,9 @@ class BackupViewModel(
     }
 
     companion object {
+        const val BLOCKING_RECOVERY_USER_MESSAGE =
+            "Encrypted vault recovery is pending. Your preserved vault files were kept safe. Backup and restore are paused until recovery completes."
+
         fun factory(context: Context): ViewModelProvider.Factory {
             val appContext = context.applicationContext
             return object : ViewModelProvider.Factory {

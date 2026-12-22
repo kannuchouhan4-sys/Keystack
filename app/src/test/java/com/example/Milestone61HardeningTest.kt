@@ -100,7 +100,9 @@ class Milestone61HardeningTest {
             keyManager = keyManager,
             vaultRootDir = File(tempRoot, "encrypted_vault"),
             viewerCacheDir = File(tempRoot, "secure_viewer_cache"),
-            onDeleteHardwarePinKey = { id -> pinHw?.deleteKey(id) }
+            onDeleteHardwarePinKey = { id -> pinHw?.deleteKey(id) },
+            onDeleteBiometricKey = { com.example.security.BiometricKeyDeletionResult.AlreadyAbsent },
+            journalDirectorySyncer = {}
         )
         credRepo = EncryptedCredentialRepository(
             credentialDao = db.credentialDao(),

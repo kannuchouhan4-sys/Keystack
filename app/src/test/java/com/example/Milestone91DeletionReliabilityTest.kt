@@ -128,6 +128,8 @@ class Milestone91DeletionReliabilityTest {
                 deletedHwKeys += id
                 hwCipher.deleteKey(id)
             },
+            onDeleteBiometricKey = { com.example.security.BiometricKeyDeletionResult.AlreadyAbsent },
+            journalDirectorySyncer = {},
             onCancelProfileBackups = { id -> cancelHandler(id) },
             fileDeleter = { target ->
                 if (blockFileDelete.get()) false else target.delete()

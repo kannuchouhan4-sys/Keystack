@@ -156,7 +156,9 @@ class Milestone8SupabaseAuthTest {
             documentDao = db.documentDao(),
             keyManager = keyManager,
             vaultRootDir = File(root, "encrypted_vault"),
-            viewerCacheDir = File(root, "viewer_cache")
+            viewerCacheDir = File(root, "viewer_cache"),
+            onDeleteBiometricKey = { com.example.security.BiometricKeyDeletionResult.AlreadyAbsent },
+            journalDirectorySyncer = {}
         )
         val credRepo = EncryptedCredentialRepository(
             credentialDao = db.credentialDao(),

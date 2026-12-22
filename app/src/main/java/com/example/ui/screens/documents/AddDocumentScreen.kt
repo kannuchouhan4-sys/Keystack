@@ -513,6 +513,7 @@ internal fun <T> SelectionBottomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = VaultSpacing.Xl)
                 .padding(bottom = VaultSpacing.Xxl)
         ) {

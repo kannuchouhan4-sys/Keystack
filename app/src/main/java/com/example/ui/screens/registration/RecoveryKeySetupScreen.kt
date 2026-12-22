@@ -45,6 +45,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -57,6 +58,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.security.ProfileKeyEnvelopes
+import com.example.security.RecoveryExportResult
+import com.example.security.RecoveryKeyExportHelper
 import com.example.security.SensitiveClipboardHelper
 import com.example.ui.components.VaultBackground
 import com.example.ui.components.VaultButton
@@ -68,7 +71,7 @@ import com.example.ui.components.VaultTextField
 import com.example.ui.components.VaultTopBar
 import com.example.ui.theme.VaultSpacing
 import com.example.ui.theme.VaultTheme
-import java.nio.charset.StandardCharsets
+import kotlinx.coroutines.launch
 
 /**
  * FLAG_SECURE Recovery Key Creation & Rotation screen.
@@ -86,6 +89,7 @@ fun RecoveryKeySetupScreen(
     onClearPendingKey: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var isKeyVisible by remember { mutableStateOf(false) }
     var statusBanner by remember { mutableStateOf<String?>(null) }
     var showSaveConsentDialog by rememberSaveable { mutableStateOf(false) }
@@ -104,22 +108,26 @@ fun RecoveryKeySetupScreen(
         contract = ActivityResultContracts.CreateDocument("text/plain")
     ) { uri ->
         if (uri != null) {
-            val saved = runCatching {
-                context.contentResolver.openOutputStream(uri)?.use { stream ->
-                    val content = buildString {
-                        appendLine("KeyStack Offline Recovery Key")
-                        appendLine("Store this file outside your device (e.g., encrypted drive or printed paper).")
-                        appendLine("Anyone with this key can decrypt your profile.")
-                        appendLine()
-                        appendLine(recoveryKey)
-                    }
-                    stream.write(content.toByteArray(StandardCharsets.UTF_8))
-                } ?: error("Unable to open destination file.")
-            }
-            statusBanner = if (saved.isSuccess) {
-                "Recovery key saved to the file you selected. Move it to secure offline storage."
-            } else {
-                "Could not save recovery key file. Please copy or write it down instead."
+            scope.launch {
+                statusBanner = when (
+                    val result = RecoveryKeyExportHelper.exportToUri(
+                        contentResolver = context.contentResolver,
+                        uri = uri,
+                        recoveryKey = recoveryKey,
+                        allowOverwriteExisting = false
+                    )
+                ) {
+                    is RecoveryExportResult.SavedDurable ->
+                        "Recovery key saved and synced to the file you selected. Move it to secure offline storage."
+                    is RecoveryExportResult.SavedSyncUnsupported ->
+                        "Recovery key was written, but this storage provider could not confirm disk sync. Open and verify the file before continuing."
+                    is RecoveryExportResult.RefusedExistingFile ->
+                        "Selected file already contains data and was not overwritten. Choose a new filename."
+                    is RecoveryExportResult.RefusedUnverifiedDestination ->
+                        "Could not verify that the selected file is empty. No file was overwritten; choose a new empty location or write the key down."
+                    is RecoveryExportResult.Failed ->
+                        result.safeMessage
+                }
             }
         }
     }

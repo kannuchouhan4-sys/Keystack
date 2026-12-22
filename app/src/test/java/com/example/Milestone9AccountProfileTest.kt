@@ -133,6 +133,8 @@ class Milestone9AccountProfileTest {
                 deletedHwKeyProfiles += id
                 hwCipher.deleteKey(id)
             },
+            onDeleteBiometricKey = { com.example.security.BiometricKeyDeletionResult.AlreadyAbsent },
+            journalDirectorySyncer = {},
             onCancelProfileBackups = { id ->
                 cancelledBackupProfiles += id
                 com.example.backup.BackupCancellationResult(cancelled = true)

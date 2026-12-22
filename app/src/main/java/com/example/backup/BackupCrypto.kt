@@ -146,20 +146,22 @@ object BackupCrypto {
             if (normalized in FORBIDDEN_BACKUP_KEYS) {
                 throw VaultCryptoException("Backup rejected: forbidden field '$key' detected.")
             }
-            when (val value = obj.opt(key)) {
-                is JSONObject -> inspectObject(value)
-                is JSONArray -> inspectArray(value)
-                else -> Unit
+            val value: Any? = obj.opt(key)
+            if (value is JSONObject) {
+                inspectObject(value)
+            } else if (value is JSONArray) {
+                inspectArray(value)
             }
         }
     }
 
     private fun inspectArray(arr: JSONArray) {
         for (i in 0 until arr.length()) {
-            when (val value = arr.opt(i)) {
-                is JSONObject -> inspectObject(value)
-                is JSONArray -> inspectArray(value)
-                else -> Unit
+            val value: Any? = arr.opt(i)
+            if (value is JSONObject) {
+                inspectObject(value)
+            } else if (value is JSONArray) {
+                inspectArray(value)
             }
         }
     }
