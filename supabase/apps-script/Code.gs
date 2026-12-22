@@ -717,7 +717,7 @@ function validatePayload_(parsed, nowSeconds, toleranceSeconds) {
     return { ok: false, error: "unexpected_payload_fields" };
   }
   for (var i = 0; i < keys.length; i++) {
-    if (!KEYSTACK_ALLOWED_PAYLOAD_KEYS_.hasOwnProperty(keys[i])) {
+    if (!hasOwn_(KEYSTACK_ALLOWED_PAYLOAD_KEYS_, keys[i])) {
       return { ok: false, error: "unexpected_payload_fields" };
     }
   }
@@ -749,7 +749,7 @@ function validatePayload_(parsed, nowSeconds, toleranceSeconds) {
     return { ok: false, error: "invalid_signature_format" };
   }
 
-  if (typeof parsed.action !== "string" || !KEYSTACK_ALLOWED_ACTIONS_.hasOwnProperty(parsed.action)) {
+  if (typeof parsed.action !== "string" || !hasOwn_(KEYSTACK_ALLOWED_ACTIONS_, parsed.action)) {
     return { ok: false, error: "unsupported_action" };
   }
 
@@ -780,7 +780,7 @@ function validateOptionalHeaders_(rawHeaders, payload) {
   if (!rawHeaders || typeof rawHeaders !== "object") {
     return { ok: true };
   }
-  var normalized = {};
+  var normalized = Object.create(null);
   var keys = Object.keys(rawHeaders);
   for (var i = 0; i < keys.length; i++) {
     normalized[String(keys[i]).toLowerCase()] = String(rawHeaders[keys[i]]);
@@ -798,7 +798,7 @@ function validateOptionalHeaders_(rawHeaders, payload) {
     var name = headerPairs[j][0];
     var expected = headerPairs[j][1];
     var errCode = headerPairs[j][2];
-    if (!normalized.hasOwnProperty(name)) {
+    if (!hasOwn_(normalized, name)) {
       continue;
     }
     var actual = normalized[name];

@@ -1053,3 +1053,161 @@ test("Issue B regression: corrupt recipient and global rate-limit states fail cl
     { ok: false, error: "global_state_not_corrupt" },
   );
 });
+
+function signRawV2Payload(fields: {
+  webhook_id: string;
+  email: string;
+  otp: string;
+  action: string;
+  timestamp: string;
+  nonce: string;
+}): Record<string, string> {
+  const canonical = [
+    "KEYSTACK-MAILER-V2",
+    fields.webhook_id,
+    fields.timestamp,
+    fields.nonce,
+    fields.action,
+    fields.email,
+    fields.otp,
+  ].join("\n");
+  const signature = crypto
+    .createHmac("sha256", Buffer.from(TEST_HMAC_SECRET, "utf8"))
+    .update(Buffer.from(canonical, "utf8"))
+    .digest("hex");
+  return {
+    ...fields,
+    signature_version: "v2",
+    signature,
+  };
+}
+
+test("Allowlist hardening regression: rejects inherited property names in actions and keys and safely handles shadowed optional headers", async () => {
+  const env = createMockAppsScriptEnv();
+
+  // 1. Validly signed actions named hasOwnProperty, constructor, __proto__, and toString are rejected.
+  const inheritedActions = ["hasOwnProperty", "constructor", "__proto__", "toString"];
+  for (let i = 0; i < inheritedActions.length; i++) {
+    const action = inheritedActions[i];
+    const bodyObj = signRawV2Payload({
+      webhook_id: `msg_inh_act_${i}`,
+      email: TEST_EMAIL,
+      otp: "000123",
+      action,
+      timestamp: String(TEST_BASE_SEC),
+      nonce: nonceHex(1400 + i),
+    });
+    const res = env.parseOutput(
+      env.api.doPost({
+        postData: {
+          type: "application/json; charset=utf-8",
+          contents: JSON.stringify(bodyObj),
+        },
+      }),
+    );
+    assert.deepEqual(res, { ok: false, error: "unsupported_action", uncertain: false }, action);
+  }
+
+  // 2. Unexpected payload keys involving inherited property names (8 keys total, replacing a real key)
+  //    AND extra 9th inherited property key are both rejected with unexpected_payload_fields.
+  const inheritedKeys = ["hasOwnProperty", "constructor", "__proto__", "toString"];
+  for (let i = 0; i < inheritedKeys.length; i++) {
+    const badKey = inheritedKeys[i];
+    const base = signRawV2Payload({
+      webhook_id: `msg_inh_key_${i}`,
+      email: TEST_EMAIL,
+      otp: "000123",
+      action: "signup",
+      timestamp: String(TEST_BASE_SEC),
+      nonce: nonceHex(1420 + i),
+    });
+
+    // Replace one allowlisted key with an inherited property name (keeps length === 8).
+    const replacedEntries = Object.entries(base).filter(([k]) => k !== "nonce");
+    replacedEntries.push([badKey, nonceHex(1420 + i)]);
+    const replacedJson =
+      "{" +
+      replacedEntries
+        .map(([k, v]) => `${JSON.stringify(k)}:${JSON.stringify(v)}`)
+        .join(",") +
+      "}";
+    const replacedRes = env.parseOutput(
+      env.api.doPost({
+        postData: {
+          type: "application/json; charset=utf-8",
+          contents: replacedJson,
+        },
+      }),
+    );
+    assert.deepEqual(
+      replacedRes,
+      { ok: false, error: "unexpected_payload_fields", uncertain: false },
+      `replaced key ${badKey}`,
+    );
+
+    // Extra 9th inherited key alongside all 8 valid keys.
+    const extraJson =
+      JSON.stringify(base).slice(0, -1) + `,${JSON.stringify(badKey)}:"shadow"}`;
+    const extraRes = env.parseOutput(
+      env.api.doPost({
+        postData: {
+          type: "application/json; charset=utf-8",
+          contents: extraJson,
+        },
+      }),
+    );
+    assert.deepEqual(
+      extraRes,
+      { ok: false, error: "unexpected_payload_fields", uncertain: false },
+      `extra key ${badKey}`,
+    );
+  }
+
+  // 3. Optional headers shadowing Object.prototype methods (hasOwnProperty, constructor, toString, __proto__)
+  //    do not throw or break validation for legitimate signup and magiclink requests.
+  const validSignup = await makeSignedEvent({
+    webhookId: "msg_shadow_hdr_signup",
+    action: "signup",
+    nonce: nonceHex(1440),
+    includeHeaders: true,
+    headerOverrides: {
+      hasOwnProperty: "not-a-function",
+      constructor: "shadowed",
+      toString: "shadowed",
+      ["__proto__"]: "shadowed",
+    },
+  });
+  assert.deepEqual(env.parseOutput(env.api.doPost(validSignup.event)), { ok: true });
+
+  const validMagic = await makeSignedEvent({
+    webhookId: "msg_shadow_hdr_magic",
+    action: "magiclink",
+    nonce: nonceHex(1441),
+    includeHeaders: true,
+    headerOverrides: {
+      hasOwnProperty: "not-a-function",
+      "X-KeyStack-Webhook-Id": "msg_shadow_hdr_magic",
+    },
+  });
+  assert.deepEqual(env.parseOutput(env.api.doPost(validMagic.event)), { ok: true });
+
+  // Shadowed header alongside mismatched webhook-id is still rejected cleanly.
+  const mismatchedWithShadow = await makeSignedEvent({
+    webhookId: "msg_shadow_mismatch_body",
+    action: "signup",
+    nonce: nonceHex(1442),
+    includeHeaders: true,
+    headerOverrides: {
+      hasOwnProperty: "not-a-function",
+      "X-KeyStack-Webhook-Id": "msg_shadow_mismatch_header",
+    },
+  });
+  assert.deepEqual(env.parseOutput(env.api.doPost(mismatchedWithShadow.event)), {
+    ok: false,
+    error: "header_mismatch_webhook_id",
+    uncertain: false,
+  });
+
+  assert.equal(env.sentMails.length, 2);
+});
+
