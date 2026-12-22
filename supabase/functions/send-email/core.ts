@@ -4,37 +4,50 @@
  * Designed using strictly standard Web APIs and erasable TypeScript so it runs identically
  * under Supabase Edge Runtime (Deno) and Node.js 22+ automated tests.
  *
- * SECURITY INVARIANTS:
+ * SECURITY & IDEMPOTENCY INVARIANTS:
  * - Never logs or echoes OTP codes, tokens, email addresses, webhook secrets, HMAC secrets,
  *   downstream URLs, or raw request/response bodies.
  * - Accepts only verified Standard Webhooks POST requests with fresh timestamps.
+ * - Never trusts an unsigned `webhook-id`: only after Standard Webhooks verification passes is
+ *   `webhook-id` used for replay/idempotency reservation or forwarded inside the HMAC-signed
+ *   Apps Script payload.
  * - Reads the numeric OTP strictly from `email_data.token` (6 digits, matching VAULT Android's
  *   `FormValidators.validateOtp`). Never constructs or forwards magic links, confirmation URLs,
  *   or token hashes.
- * - Signs server-to-server forwarding requests with HMAC-SHA256 over a fixed LF-delimited
- *   canonical message bound to timestamp, unique CSPRNG nonce, action, normalized email, and OTP.
+ * - Supports only `signup` and `magiclink` (Supabase's internal event name for passwordless
+ *   6-digit numeric OTP sign-in). `email_change` is explicitly rejected until dual-confirmation
+ *   field semantics (`user.new_email` / `email_data.token_new`) are implemented unambiguously.
+ * - Signs server-to-server forwarding requests with HMAC-SHA256 over the `KEYSTACK-MAILER-V2`
+ *   canonical message binding verified `webhook_id`, timestamp, CSPRNG nonce, action,
+ *   normalized email, and OTP.
  */
 
 export const MAX_WEBHOOK_BODY_BYTES = 65_536;
 export const MAX_DOWNSTREAM_BODY_BYTES = 16_384;
 export const DEFAULT_DOWNSTREAM_TIMEOUT_MS = 4_000;
 export const WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS = 300;
+export const DEFAULT_REPLAY_TTL_SECONDS = WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS * 2;
+export const DEFAULT_IN_FLIGHT_LEASE_SECONDS = 30;
 export const MIN_HMAC_SECRET_BYTES = 32;
 export const MIN_WEBHOOK_SECRET_BYTES = 16;
 
-export const CANONICAL_MESSAGE_VERSION = "KEYSTACK-MAILER-V1";
-export const SIGNATURE_VERSION_HEADER = "v1";
+export const CANONICAL_MESSAGE_VERSION = "KEYSTACK-MAILER-V2";
+export const SIGNATURE_VERSION_HEADER = "v2";
 
 /**
- * Email authentication actions supported by VAULT's numeric 6-digit OTP flow:
- * - `signup`: registration via `POST /auth/v1/otp` (`create_user: true`)
- * - `magiclink`: existing-account sign-in via `POST /auth/v1/otp` (`create_user: false`)
- * - `email_change`: account email change confirmation via `POST /auth/v1/verify` (`type: "email_change"`)
+ * Email authentication actions supported by VAULT's manual 6-digit numeric OTP flow:
+ * - `signup`: new account registration via `POST /auth/v1/otp` (`create_user: true`)
+ * - `magiclink`: Supabase's internal label for existing-account passwordless email OTP sign-in
+ *   via `POST /auth/v1/otp` (`create_user: false`). This is NOT permission to send a clickable
+ *   magic link; only the 6-digit numeric `email_data.token` is extracted and forwarded.
+ *
+ * `email_change` is intentionally NOT enabled here because when Supabase Secure Email Change is
+ * active, dual-confirmation payloads split `user.email`/`user.new_email` and
+ * `email_data.token`/`email_data.token_new`. Rejecting it explicitly avoids guessing recipients.
  */
 export const SUPPORTED_EMAIL_ACTIONS = [
   "signup",
   "magiclink",
-  "email_change",
 ] as const;
 
 export type SupportedEmailAction = (typeof SUPPORTED_EMAIL_ACTIONS)[number];
@@ -69,23 +82,39 @@ export interface SendEmailConfig {
   timestampToleranceSeconds?: number;
 }
 
+export type WebhookReservationStatus =
+  | "acquired"
+  | "in_flight"
+  | "delivered"
+  | "uncertain";
+
+/**
+ * Atomic event-level idempotency guard interface keyed by the verified Supabase `webhook-id`.
+ *
+ * Production note: the built-in in-memory implementation protects only a single warm Edge Function
+ * isolate against concurrent duplicates and sequential retries. Durable cross-isolate idempotency
+ * MUST also be enforced by the Google Apps Script receiver (e.g., `LockService.getScriptLock()`
+ * plus `CacheService`/`PropertiesService` keyed by `webhook_id`), atomically reserving
+ * `webhook_id` before sending mail and keeping uncertain outcomes reserved rather than resending.
+ */
+export interface WebhookReplayGuard {
+  reserve(webhookId: string, nowSeconds: number): WebhookReservationStatus;
+  markDelivered(webhookId: string, nowSeconds: number): void;
+  markUncertain(webhookId: string, nowSeconds: number): void;
+  release(webhookId: string): void;
+}
+
 export interface SendEmailHandlerDeps {
   getConfig: () => SendEmailConfig;
   createWebhookVerifier: (base64HookSecret: string) => WebhookVerifier;
   fetchFn?: typeof fetch;
   nowMs?: () => number;
   generateNonce?: () => string;
-  /**
-   * Optional best-effort webhook-id replay check.
-   * Note: Supabase Edge Functions are ephemeral and horizontally scaled, so an in-memory set only
-   * catches duplicate deliveries hitting the same isolate. Durable cross-isolate replay protection
-   * must also be enforced by the downstream Apps Script receiver using timestamp + nonce.
-   */
-  isWebhookIdSeen?: (webhookId: string, nowSeconds: number) => boolean;
-  recordWebhookId?: (webhookId: string, nowSeconds: number) => void;
+  replayGuard?: WebhookReplayGuard;
 }
 
 export interface ForwardingPayload {
+  webhook_id: string;
   email: string;
   otp: string;
   action: SupportedEmailAction;
@@ -119,7 +148,12 @@ function jsonResponse(status: number, body: Record<string, unknown>): Response {
   });
 }
 
-function errorResponse(status: number, code: string, message: string, extraHeaders?: Record<string, string>): Response {
+function errorResponse(
+  status: number,
+  code: string,
+  message: string,
+  extraHeaders?: Record<string, string>,
+): Response {
   const headers: Record<string, string> = {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
@@ -135,6 +169,10 @@ function errorResponse(status: number, code: string, message: string, extraHeade
 /**
  * Validates and normalizes Supabase's documented `v1,whsec_<base64>` hook secret format into the
  * raw base64 secret expected by `new Webhook(secret)`.
+ *
+ * Verified against `standardwebhooks@1.0.0`: passing `"v1,whsec_..."` directly throws
+ * `Base64Coder: incorrect characters for decoding`, while raw `<base64>` (and `"whsec_<base64>"`)
+ * are accepted and verify `v1,<base64sig>` signatures cleanly.
  */
 export function normalizeSupabaseHookSecret(rawSecret: string): string | null {
   const trimmed = rawSecret.trim();
@@ -148,6 +186,14 @@ export function normalizeSupabaseHookSecret(rawSecret: string): string | null {
   } catch {
     return null;
   }
+}
+
+export function validateWebhookId(rawId: unknown): string | null {
+  if (typeof rawId !== "string") return null;
+  const trimmed = rawId.trim();
+  if (trimmed.length === 0 || trimmed.length > 256) return null;
+  if (CONTROL_OR_WHITESPACE_REGEX.test(trimmed)) return null;
+  return trimmed;
 }
 
 export function validateMailerUrl(rawUrl: string): URL | null {
@@ -223,7 +269,7 @@ export function extractWebhookHeaders(headers: Headers): ValidationResult<Webhoo
     };
   }
 
-  if (CONTROL_OR_WHITESPACE_REGEX.test(id) || id.length > 256) {
+  if (validateWebhookId(id) === null) {
     return {
       ok: false,
       status: 401,
@@ -365,14 +411,16 @@ export function bytesToLowerHex(bytes: Uint8Array): string {
 /**
  * Exact canonical HMAC-SHA256 message format agreed upon with the Google Apps Script receiver:
  *
- *   KEYSTACK-MAILER-V1\n<timestamp>\n<nonce>\n<action>\n<email>\n<otp>
+ *   KEYSTACK-MAILER-V2\n<webhook_id>\n<timestamp>\n<nonce>\n<action>\n<email>\n<otp>
  *
  * - Fields are strictly separated by LF (`\n`, U+000A) with NO trailing newline.
  * - Encoded as UTF-8 bytes before computing HMAC-SHA256.
+ * - `webhook_id` is the verified Supabase `webhook-id` header (never an unsigned header).
  * - None of the fields may contain whitespace or control characters, preventing delimiter injection.
  */
 export function buildCanonicalMessage(payload: ForwardingPayload): string {
   if (
+    validateWebhookId(payload.webhook_id) === null ||
     !INTEGER_SECONDS_REGEX.test(payload.timestamp) ||
     !NONCE_REGEX.test(payload.nonce) ||
     !SUPPORTED_ACTION_SET.has(payload.action) ||
@@ -384,6 +432,7 @@ export function buildCanonicalMessage(payload: ForwardingPayload): string {
 
   return [
     CANONICAL_MESSAGE_VERSION,
+    payload.webhook_id,
     payload.timestamp,
     payload.nonce,
     payload.action,
@@ -419,12 +468,14 @@ export function constantTimeEqualHex(a: string, b: string): boolean {
 }
 
 export async function signForwardingRequest(
+  verifiedWebhookId: string,
   event: ValidatedWebhookEvent,
   hmacSecret: string,
   timestampSeconds: number,
   nonce: string,
 ): Promise<SignedForwardingRequest> {
   const payload: ForwardingPayload = {
+    webhook_id: verifiedWebhookId,
     email: event.email,
     otp: event.otp,
     action: event.action,
@@ -444,6 +495,7 @@ export async function signForwardingRequest(
       "Content-Type": "application/json; charset=utf-8",
       "Accept": "application/json",
       "X-KeyStack-Signature-Version": SIGNATURE_VERSION_HEADER,
+      "X-KeyStack-Webhook-Id": payload.webhook_id,
       "X-KeyStack-Timestamp": payload.timestamp,
       "X-KeyStack-Nonce": payload.nonce,
       "X-KeyStack-Signature": signatureHex,
@@ -528,12 +580,16 @@ function isAllowedAppsScriptRedirect(location: string, baseUrl: URL): URL | null
 
 export type ForwardOutcome =
   | { ok: true }
-  | { ok: false; status: number; code: string; message: string };
+  | { ok: false; status: number; code: string; message: string; uncertain: boolean };
 
 /**
  * Forwards the signed OTP payload to Google Apps Script with a single attempt, strict timeout,
  * safe redirect handling (at most one body-less GET hop to `script.googleusercontent.com`), and
  * fail-closed JSON delivery confirmation (`{ "ok": true }`).
+ *
+ * Returns `uncertain: true` whenever the POST may already have been processed by Apps Script
+ * (timeout, network drop, 5xx, unexpected redirect, unreadable/non-JSON response, or missing
+ * boolean `ok` field) so callers do not blindly resend duplicate OTP emails.
  */
 export async function forwardOtpToMailer(
   mailerUrl: URL,
@@ -565,6 +621,7 @@ export async function forwardOtpToMailer(
           status: 502,
           code: "downstream_redirect_rejected",
           message: "Downstream email service returned an unexpected redirect.",
+          uncertain: true,
         };
       }
       response = await fetchFn(redirectUrl.toString(), {
@@ -576,11 +633,14 @@ export async function forwardOtpToMailer(
     }
 
     if (!response.ok) {
+      const definitePreSendRejection =
+        response.status >= 400 && response.status < 500;
       return {
         ok: false,
         status: 502,
         code: "downstream_delivery_failed",
         message: "Downstream email service rejected the delivery request.",
+        uncertain: !definitePreSendRejection,
       };
     }
 
@@ -591,6 +651,7 @@ export async function forwardOtpToMailer(
         status: 502,
         code: "downstream_invalid_response",
         message: "Downstream email service did not confirm delivery.",
+        uncertain: true,
       };
     }
 
@@ -601,6 +662,7 @@ export async function forwardOtpToMailer(
         status: 502,
         code: "downstream_invalid_response",
         message: "Downstream email service returned an unreadable response.",
+        uncertain: true,
       };
     }
 
@@ -613,20 +675,39 @@ export async function forwardOtpToMailer(
         status: 502,
         code: "downstream_invalid_response",
         message: "Downstream email service did not return valid JSON.",
+        uncertain: true,
       };
     }
 
-    if (
-      parsedBody === null ||
-      typeof parsedBody !== "object" ||
-      Array.isArray(parsedBody) ||
-      (parsedBody as Record<string, unknown>).ok !== true
-    ) {
+    if (parsedBody === null || typeof parsedBody !== "object" || Array.isArray(parsedBody)) {
       return {
         ok: false,
         status: 502,
         code: "downstream_delivery_unconfirmed",
         message: "Downstream email service did not confirm successful delivery.",
+        uncertain: true,
+      };
+    }
+
+    const okField = (parsedBody as Record<string, unknown>).ok;
+    if (okField === false) {
+      // Explicit `ok: false` signals downstream did not complete delivery.
+      return {
+        ok: false,
+        status: 502,
+        code: "downstream_delivery_unconfirmed",
+        message: "Downstream email service did not confirm successful delivery.",
+        uncertain: false,
+      };
+    }
+
+    if (okField !== true) {
+      return {
+        ok: false,
+        status: 502,
+        code: "downstream_delivery_unconfirmed",
+        message: "Downstream email service did not confirm successful delivery.",
+        uncertain: true,
       };
     }
 
@@ -638,6 +719,7 @@ export async function forwardOtpToMailer(
         status: 504,
         code: "downstream_timeout",
         message: "Downstream email service timed out before confirming delivery.",
+        uncertain: true,
       };
     }
     return {
@@ -645,43 +727,74 @@ export async function forwardOtpToMailer(
       status: 502,
       code: "downstream_network_error",
       message: "Could not reach the downstream email service.",
+      uncertain: true,
     };
   } finally {
     clearTimeout(timer);
   }
 }
 
+interface ReplayEntry {
+  state: "in_flight" | "delivered" | "uncertain";
+  expiresAt: number;
+}
+
+/**
+ * Isolate-local atomic reservation guard preventing concurrent and sequential duplicate
+ * forwarding of the same verified `webhook-id` inside a single warm Edge Function isolate.
+ */
 export function createInMemoryWebhookReplayGuard(
-  ttlSeconds: number = WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS * 2,
+  ttlSeconds: number = DEFAULT_REPLAY_TTL_SECONDS,
+  inFlightLeaseSeconds: number = DEFAULT_IN_FLIGHT_LEASE_SECONDS,
   maxEntries: number = 10_000,
-): {
-  isWebhookIdSeen: (webhookId: string, nowSeconds: number) => boolean;
-  recordWebhookId: (webhookId: string, nowSeconds: number) => void;
-} {
-  const seen = new Map<string, number>();
+): WebhookReplayGuard {
+  const entries = new Map<string, ReplayEntry>();
 
   function prune(nowSeconds: number): void {
-    for (const [id, expiresAt] of seen.entries()) {
-      if (expiresAt <= nowSeconds) {
-        seen.delete(id);
+    for (const [id, entry] of entries.entries()) {
+      if (entry.expiresAt <= nowSeconds) {
+        entries.delete(id);
       }
     }
-    while (seen.size > maxEntries) {
-      const oldestKey = seen.keys().next().value;
+    while (entries.size > maxEntries) {
+      const oldestKey = entries.keys().next().value;
       if (oldestKey === undefined) break;
-      seen.delete(oldestKey);
+      entries.delete(oldestKey);
     }
   }
 
   return {
-    isWebhookIdSeen(webhookId: string, nowSeconds: number): boolean {
+    reserve(webhookId: string, nowSeconds: number): WebhookReservationStatus {
       prune(nowSeconds);
-      const expiresAt = seen.get(webhookId);
-      return expiresAt !== undefined && expiresAt > nowSeconds;
+      const existing = entries.get(webhookId);
+      if (existing && existing.expiresAt > nowSeconds) {
+        return existing.state;
+      }
+      entries.set(webhookId, {
+        state: "in_flight",
+        expiresAt: nowSeconds + inFlightLeaseSeconds,
+      });
+      return "acquired";
     },
-    recordWebhookId(webhookId: string, nowSeconds: number): void {
+    markDelivered(webhookId: string, nowSeconds: number): void {
       prune(nowSeconds);
-      seen.set(webhookId, nowSeconds + ttlSeconds);
+      entries.set(webhookId, {
+        state: "delivered",
+        expiresAt: nowSeconds + ttlSeconds,
+      });
+    },
+    markUncertain(webhookId: string, nowSeconds: number): void {
+      prune(nowSeconds);
+      entries.set(webhookId, {
+        state: "uncertain",
+        expiresAt: nowSeconds + ttlSeconds,
+      });
+    },
+    release(webhookId: string): void {
+      const existing = entries.get(webhookId);
+      if (existing && existing.state === "in_flight") {
+        entries.delete(webhookId);
+      }
     },
   };
 }
@@ -695,6 +808,7 @@ export function createSendEmailHandler(
   const fetchFn = deps.fetchFn ?? fetch;
   const nowMs = deps.nowMs ?? (() => Date.now());
   const generateNonce = deps.generateNonce ?? defaultGenerateNonce;
+  const replayGuard = deps.replayGuard;
 
   return async (req: Request): Promise<Response> => {
     // 1. Accept POST only.
@@ -769,19 +883,22 @@ export function createSendEmailHandler(
     }
 
     // 7. Verify incoming request signature using the official Standard Webhooks library.
+    //    NEVER trust `webhook-id` before this step succeeds.
     try {
       const verifier = deps.createWebhookVerifier(base64HookSecret);
       verifier.verify(rawBody, webhookHeaders);
-    } catch {
+    } catch (err) {
+      // `standardwebhooks@1.0.0` runs `JSON.parse` only after the HMAC-SHA256 signature matches,
+      // so a SyntaxError indicates an authenticated webhook containing malformed JSON.
+      if (err instanceof SyntaxError) {
+        return errorResponse(400, "malformed_json", "Webhook request body is not valid JSON.");
+      }
       return errorResponse(401, "invalid_signature", "Webhook signature verification failed.");
     }
 
-    // 8. Best-effort replay check on verified webhook-id (durable replay checks also run downstream).
-    if (deps.isWebhookIdSeen?.(webhookHeaders["webhook-id"], nowSeconds)) {
-      return errorResponse(409, "replayed_webhook", "Duplicate webhook delivery rejected.");
-    }
+    const verifiedWebhookId = webhookHeaders["webhook-id"];
 
-    // 9. Parse JSON strictly after signature verification.
+    // 8. Parse JSON strictly after signature verification.
     let parsedJson: unknown;
     try {
       parsedJson = JSON.parse(rawBody);
@@ -789,13 +906,13 @@ export function createSendEmailHandler(
       return errorResponse(400, "malformed_json", "Webhook request body is not valid JSON.");
     }
 
-    // 10. Validate action allowlist, recipient email, and exact 6-digit numeric OTP from email_data.token.
+    // 9. Validate action allowlist (`signup`, `magiclink`), recipient email, and exact 6-digit OTP.
     const eventResult = extractAndValidateEvent(parsedJson);
     if (!eventResult.ok) {
       return errorResponse(eventResult.status, eventResult.code, eventResult.message);
     }
 
-    // 11. Build and sign minimal forwarding request (email, otp, action, timestamp, nonce).
+    // 10. Generate CSPRNG nonce and sign forwarding request (including verified `webhook_id`).
     const nonce = generateNonce();
     if (!NONCE_REGEX.test(nonce)) {
       return errorResponse(500, "nonce_generation_failed", "Could not prepare delivery request.");
@@ -803,21 +920,64 @@ export function createSendEmailHandler(
 
     let signedRequest: SignedForwardingRequest;
     try {
-      signedRequest = await signForwardingRequest(eventResult.value, hmacSecret, nowSeconds, nonce);
+      signedRequest = await signForwardingRequest(
+        verifiedWebhookId,
+        eventResult.value,
+        hmacSecret,
+        nowSeconds,
+        nonce,
+      );
     } catch {
       return errorResponse(500, "signing_failed", "Could not sign delivery request.");
     }
 
+    // 11. Atomically reserve verified `webhook_id` before sending so concurrent duplicates cannot
+    //     trigger multiple OTP emails within the same isolate.
+    if (replayGuard) {
+      const status = replayGuard.reserve(verifiedWebhookId, nowSeconds);
+      if (status === "delivered") {
+        return errorResponse(409, "duplicate_webhook", "Duplicate webhook delivery rejected.");
+      }
+      if (status === "in_flight") {
+        return errorResponse(
+          409,
+          "webhook_in_progress",
+          "Webhook delivery is already in progress.",
+        );
+      }
+      if (status === "uncertain") {
+        return errorResponse(
+          409,
+          "webhook_uncertain",
+          "Previous delivery outcome is uncertain; automatic resend blocked.",
+        );
+      }
+    }
+
     // 12. Forward once with timeout compatible with Supabase's HTTP Hook limit.
     const timeoutMs = config.downstreamTimeoutMs ?? DEFAULT_DOWNSTREAM_TIMEOUT_MS;
-    const forwardOutcome = await forwardOtpToMailer(mailerUrl, signedRequest, timeoutMs, fetchFn);
+    let forwardOutcome: ForwardOutcome;
+    try {
+      forwardOutcome = await forwardOtpToMailer(mailerUrl, signedRequest, timeoutMs, fetchFn);
+    } catch {
+      replayGuard?.markUncertain(verifiedWebhookId, nowSeconds);
+      return errorResponse(
+        502,
+        "downstream_network_error",
+        "Could not reach the downstream email service.",
+      );
+    }
+
     if (!forwardOutcome.ok) {
+      if (forwardOutcome.uncertain) {
+        replayGuard?.markUncertain(verifiedWebhookId, nowSeconds);
+      } else {
+        replayGuard?.release(verifiedWebhookId);
+      }
       return errorResponse(forwardOutcome.status, forwardOutcome.code, forwardOutcome.message);
     }
 
-    // Record webhook-id only after downstream confirms successful delivery so transient failures
-    // can be retried by Supabase within the timestamp window.
-    deps.recordWebhookId?.(webhookHeaders["webhook-id"], nowSeconds);
+    replayGuard?.markDelivered(verifiedWebhookId, nowSeconds);
 
     // Supabase Send Email Hook expects HTTP 200 with an empty JSON object on success.
     // Never return OTP, email, or downstream metadata in the response.

@@ -1,17 +1,21 @@
 import { Webhook } from "standardwebhooks";
 import {
   DEFAULT_DOWNSTREAM_TIMEOUT_MS,
+  DEFAULT_IN_FLIGHT_LEASE_SECONDS,
+  DEFAULT_REPLAY_TTL_SECONDS,
   WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS,
   createInMemoryWebhookReplayGuard,
   createSendEmailHandler,
   type WebhookHeaders,
 } from "./core.ts";
 
-// Best-effort isolate-local replay guard. Because Edge Functions are ephemeral and can scale
-// horizontally, durable replay protection (timestamp + nonce) must also be enforced by the
-// Google Apps Script receiver.
+// Best-effort isolate-local atomic reservation guard. Because Edge Functions are ephemeral and
+// scale horizontally, durable cross-isolate idempotency (atomic reservation keyed by verified
+// `webhook_id` plus `timestamp` + `nonce` replay checks) MUST also be enforced by the Google
+// Apps Script receiver before invoking MailApp/GmailApp.
 const replayGuard = createInMemoryWebhookReplayGuard(
-  WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS * 2,
+  DEFAULT_REPLAY_TTL_SECONDS,
+  DEFAULT_IN_FLIGHT_LEASE_SECONDS,
 );
 
 const handler = createSendEmailHandler({
@@ -31,8 +35,7 @@ const handler = createSendEmailHandler({
       },
     };
   },
-  isWebhookIdSeen: replayGuard.isWebhookIdSeen,
-  recordWebhookId: replayGuard.recordWebhookId,
+  replayGuard,
 });
 
 Deno.serve(handler);
