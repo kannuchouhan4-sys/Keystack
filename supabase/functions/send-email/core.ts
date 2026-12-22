@@ -122,8 +122,19 @@ export interface ForwardingPayload {
   nonce: string;
 }
 
+/**
+ * JSON body sent to Google Apps Script. Mirrors `X-KeyStack-Signature-Version` and
+ * `X-KeyStack-Signature` inside the body because Apps Script Web App `doPost(e)` does not
+ * expose incoming HTTP request headers (`e.headers` is unavailable).
+ */
+export interface ForwardingWirePayload extends ForwardingPayload {
+  signature_version: typeof SIGNATURE_VERSION_HEADER;
+  signature: string;
+}
+
 export interface SignedForwardingRequest {
   payload: ForwardingPayload;
+  wirePayload: ForwardingWirePayload;
   bodyText: string;
   canonicalMessage: string;
   signatureHex: string;
@@ -484,10 +495,16 @@ export async function signForwardingRequest(
   };
   const canonicalMessage = buildCanonicalMessage(payload);
   const signatureHex = await computeHmacSha256Hex(hmacSecret, canonicalMessage);
-  const bodyText = JSON.stringify(payload);
+  const wirePayload: ForwardingWirePayload = {
+    ...payload,
+    signature_version: SIGNATURE_VERSION_HEADER,
+    signature: signatureHex,
+  };
+  const bodyText = JSON.stringify(wirePayload);
 
   return {
     payload,
+    wirePayload,
     bodyText,
     canonicalMessage,
     signatureHex,
@@ -689,15 +706,17 @@ export async function forwardOtpToMailer(
       };
     }
 
-    const okField = (parsedBody as Record<string, unknown>).ok;
+    const responseRecord = parsedBody as Record<string, unknown>;
+    const okField = responseRecord.ok;
     if (okField === false) {
-      // Explicit `ok: false` signals downstream did not complete delivery.
+      // Honor explicit `uncertain: true` from downstream (e.g. Apps Script SENDING/UNCERTAIN/
+      // DELIVERED or ambiguous MailApp failure); otherwise treat as definite pre-send rejection.
       return {
         ok: false,
         status: 502,
         code: "downstream_delivery_unconfirmed",
         message: "Downstream email service did not confirm successful delivery.",
-        uncertain: false,
+        uncertain: responseRecord.uncertain === true,
       };
     }
 

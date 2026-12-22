@@ -13,6 +13,7 @@ import {
   normalizeSupabaseHookSecret,
   verifyForwardingSignature,
   type ForwardingPayload,
+  type ForwardingWirePayload,
   type SendEmailConfig,
   type WebhookHeaders,
   type WebhookVerifier,
@@ -218,11 +219,12 @@ test("valid real standardwebhooks@1.0.0 signature forwards V2 HMAC-signed payloa
   assert.equal(captured[0].init?.method, "POST");
   assert.equal(captured[0].init?.redirect, "manual");
 
-  const forwardedBody = JSON.parse(String(captured[0].init?.body)) as ForwardingPayload;
+  const wireBody = JSON.parse(String(captured[0].init?.body)) as ForwardingWirePayload;
   assert.deepEqual(
-    Object.keys(forwardedBody).sort(),
-    ["action", "email", "nonce", "otp", "timestamp", "webhook_id"],
+    Object.keys(wireBody).sort(),
+    ["action", "email", "nonce", "otp", "signature", "signature_version", "timestamp", "webhook_id"],
   );
+  const { signature, signature_version, ...forwardedBody } = wireBody;
   assert.deepEqual(forwardedBody, {
     webhook_id: webhookId,
     email: TEST_EMAIL,
@@ -231,6 +233,7 @@ test("valid real standardwebhooks@1.0.0 signature forwards V2 HMAC-signed payloa
     timestamp: String(TEST_NOW_SECONDS),
     nonce: TEST_NONCE,
   });
+  assert.equal(signature_version, SIGNATURE_VERSION_HEADER);
 
   // Confirm no confirmation link / magic link / token_hash leaks into outbound request.
   const rawForwarded = String(captured[0].init?.body);
@@ -241,6 +244,7 @@ test("valid real standardwebhooks@1.0.0 signature forwards V2 HMAC-signed payloa
   const outboundHeaders = captured[0].init?.headers as Record<string, string>;
   assert.equal(outboundHeaders["X-KeyStack-Signature-Version"], SIGNATURE_VERSION_HEADER);
   assert.equal(outboundHeaders["X-KeyStack-Signature-Version"], "v2");
+  assert.equal(signature, outboundHeaders["X-KeyStack-Signature"]);
   assert.equal(outboundHeaders["X-KeyStack-Webhook-Id"], webhookId);
   assert.equal(outboundHeaders["X-KeyStack-Timestamp"], String(TEST_NOW_SECONDS));
   assert.equal(outboundHeaders["X-KeyStack-Nonce"], TEST_NONCE);
@@ -655,6 +659,19 @@ test("sequential retries: delivered blocks duplicates, definite rejection allows
           status: 200,
           headers: { "Content-Type": "application/json" },
         }),
+      expectedFirstStatus: 502,
+      expectedFirstCode: "downstream_delivery_unconfirmed",
+    },
+    {
+      name: "explicit ok false uncertain true",
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({ ok: false, error: "mail_delivery_uncertain", uncertain: true }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        ),
       expectedFirstStatus: 502,
       expectedFirstCode: "downstream_delivery_unconfirmed",
     },
