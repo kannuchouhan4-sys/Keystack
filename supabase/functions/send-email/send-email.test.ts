@@ -20,7 +20,7 @@ import {
 } from "./core.ts";
 
 interface StandardWebhookInstance {
-  verify(payload: string, headers: Record<string, string>): unknown;
+  verify(payload: string, headers: WebhookHeaders | Record<string, string>): unknown;
   sign(msgId: string, timestamp: Date, payload: string): string;
 }
 
