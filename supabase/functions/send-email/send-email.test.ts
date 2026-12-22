@@ -675,6 +675,19 @@ test("sequential retries: delivered blocks duplicates, definite rejection allows
       expectedFirstStatus: 502,
       expectedFirstCode: "downstream_delivery_unconfirmed",
     },
+    {
+      name: "explicit ok false non-boolean uncertain fails closed",
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({ ok: false, error: "reservation_uncertain", uncertain: "yes" }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        ),
+      expectedFirstStatus: 502,
+      expectedFirstCode: "downstream_delivery_unconfirmed",
+    },
   ];
 
   for (const tc of uncertainCases) {

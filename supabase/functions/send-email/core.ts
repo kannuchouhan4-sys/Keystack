@@ -709,14 +709,17 @@ export async function forwardOtpToMailer(
     const responseRecord = parsedBody as Record<string, unknown>;
     const okField = responseRecord.ok;
     if (okField === false) {
-      // Honor explicit `uncertain: true` from downstream (e.g. Apps Script SENDING/UNCERTAIN/
-      // DELIVERED or ambiguous MailApp failure); otherwise treat as definite pre-send rejection.
+      // Honor explicit `uncertain: true` from downstream (and fail closed if `uncertain` is
+      // present with a non-boolean value). Only strict `uncertain === false` or omitted
+      // `uncertain` is treated as a definite pre-send rejection.
+      const hasUncertain = Object.prototype.hasOwnProperty.call(responseRecord, "uncertain");
+      const isUncertain = hasUncertain ? responseRecord.uncertain !== false : false;
       return {
         ok: false,
         status: 502,
         code: "downstream_delivery_unconfirmed",
         message: "Downstream email service did not confirm successful delivery.",
-        uncertain: responseRecord.uncertain === true,
+        uncertain: isUncertain,
       };
     }
 

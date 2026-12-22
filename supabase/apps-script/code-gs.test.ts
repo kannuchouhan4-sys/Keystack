@@ -32,6 +32,9 @@ interface AppsScriptEnvOptions {
   initialProps?: Record<string, string>;
   remainingQuota?: number;
   tryLockBehavior?: () => boolean;
+  onGetProperties?: () => void;
+  onSetProperties?: (batch: Record<string, string>, store: Map<string, string>) => void;
+  onSetProperty?: (key: string, value: string, store: Map<string, string>) => void;
   onSendEmail?: (mail: SentMail, stateSnapshot: Record<string, string>) => void;
   nowMs?: () => number;
 }
@@ -43,13 +46,29 @@ interface AppsScriptModule {
     hmacSecretConfigured: boolean;
     hmacSecretByteLength: number;
     remainingDailyMailQuota: number | null;
+    globalRateStateCorrupt: boolean;
     counts: Record<string, number>;
+  };
+  diagnoseRateLimitState(): {
+    globalState: string;
+    globalReason: string | null;
+    validRecipientBuckets: number;
+    corruptRecipientBuckets: number;
+  };
+  resetCorruptRateLimitState(
+    target: string,
+    confirmToken: string,
+  ): {
+    ok: boolean;
+    clearedGlobal?: boolean;
+    clearedRecipientBuckets?: number;
+    error?: string;
   };
   cleanupExpiredRecords(): { ok: boolean; deletedCount?: number; error?: string };
   reconcileWebhookRecord(
     webhookId: string,
     resolution: string,
-  ): { ok: boolean; state?: string; error?: string; currentState?: string };
+  ): { ok: boolean; state?: string; error?: string; currentState?: string; uncertain?: boolean };
 }
 
 function toSignedJavaBytes(buf: Buffer): number[] {
@@ -94,13 +113,22 @@ function createMockAppsScriptEnv(options?: AppsScriptEnvOptions) {
       return store.has(key) ? store.get(key)! : null;
     },
     getProperties(): Record<string, string> {
+      if (options?.onGetProperties) {
+        options.onGetProperties();
+      }
       return Object.fromEntries(store.entries());
     },
     setProperty(key: string, value: string): void {
+      if (options?.onSetProperty) {
+        options.onSetProperty(key, String(value), store);
+      }
       store.set(key, String(value));
       recordIfWebhook(key, String(value));
     },
     setProperties(batch: Record<string, string>, deleteAllOthers?: boolean): void {
+      if (options?.onSetProperties) {
+        options.onSetProperties(batch, store);
+      }
       if (deleteAllOthers) {
         store.clear();
       }
@@ -722,6 +750,306 @@ test("getMailerStatus exposes counts and quota without leaking secrets", async (
   const status = env.api.getMailerStatus();
   assert.equal(status.hmacSecretConfigured, true);
   assert.equal(status.remainingDailyMailQuota, 99);
+  assert.equal(status.globalRateStateCorrupt, false);
   assert.equal(status.counts.DELIVERED, 1);
+  assert.equal(status.counts.CORRUPT_RECIPIENT_BUCKETS, 0);
   assert.equal(JSON.stringify(status).includes(TEST_HMAC_SECRET), false);
+});
+
+function recipientKeyFor(email: string): string {
+  return (
+    "r:" +
+    crypto.createHash("sha256").update(email, "utf8").digest("hex").slice(0, 32)
+  );
+}
+
+test("Issue A regression: classifies pre-write failures as uncertain:false and post-write failures as uncertain:true", async () => {
+  // 1. Failure strictly before any persistent write -> definite rejection (uncertain:false), safe to retry.
+  let shouldFailRead = true;
+  const preWriteEnv = createMockAppsScriptEnv({
+    onGetProperties: () => {
+      if (shouldFailRead) throw new Error("Transient read failure");
+    },
+  });
+  const preWriteReq = await makeSignedEvent({ webhookId: "msg_pre_write", nonce: nonceHex(1001) });
+  assert.deepEqual(preWriteEnv.parseOutput(preWriteEnv.api.doPost(preWriteReq.event)), {
+    ok: false,
+    error: "reservation_failed",
+    uncertain: false,
+  });
+  assert.equal(preWriteEnv.sentMails.length, 0);
+  assert.equal(preWriteEnv.store.has(webhookKeyFor("msg_pre_write")), false);
+
+  shouldFailRead = false;
+  assert.deepEqual(preWriteEnv.parseOutput(preWriteEnv.api.doPost(preWriteReq.event)), {
+    ok: true,
+  });
+  assert.equal(preWriteEnv.sentMails.length, 1);
+
+  // 2. Failure during batch write after partial mutation -> uncertain:true, retry blocked.
+  let failBatchWrite = true;
+  const partialBatchEnv = createMockAppsScriptEnv({
+    onSetProperties: (batch, store) => {
+      if (failBatchWrite) {
+        const wKey = webhookKeyFor("msg_partial_batch");
+        store.set(wKey, batch[wKey]); // simulate partial persistence before RPC error
+        throw new Error("Partial batch write error");
+      }
+    },
+  });
+  const partialReq = await makeSignedEvent({ webhookId: "msg_partial_batch", nonce: nonceHex(1002) });
+  assert.deepEqual(partialBatchEnv.parseOutput(partialBatchEnv.api.doPost(partialReq.event)), {
+    ok: false,
+    error: "reservation_uncertain",
+    uncertain: true,
+  });
+  assert.equal(partialBatchEnv.sentMails.length, 0);
+  // Repeated delivery MUST stay blocked (never silently transitions to DELIVERED or sends).
+  failBatchWrite = false;
+  const partialRetry = await makeSignedEvent({
+    webhookId: "msg_partial_batch",
+    nonce: nonceHex(1003),
+  });
+  assert.deepEqual(partialBatchEnv.parseOutput(partialBatchEnv.api.doPost(partialRetry.event)), {
+    ok: false,
+    error: "webhook_in_progress",
+    uncertain: true,
+  });
+  assert.equal(partialBatchEnv.sentMails.length, 0);
+  // Stuck RESERVED record can be manually reconciled by owner.
+  const recReserved = partialBatchEnv.api.reconcileWebhookRecord("msg_partial_batch", "CLEAR");
+  assert.deepEqual({ ...recReserved }, { ok: true, state: "CLEARED" });
+
+  // 3. Failure immediately after RESERVED persistence (before SENDING write throws) -> uncertain:true.
+  const afterReservedEnv = createMockAppsScriptEnv({
+    onSetProperty: (key) => {
+      if (key === webhookKeyFor("msg_after_reserved")) {
+        throw new Error("SENDING transition write failed");
+      }
+    },
+  });
+  const afterResReq = await makeSignedEvent({
+    webhookId: "msg_after_reserved",
+    nonce: nonceHex(1004),
+  });
+  assert.deepEqual(afterReservedEnv.parseOutput(afterReservedEnv.api.doPost(afterResReq.event)), {
+    ok: false,
+    error: "reservation_uncertain",
+    uncertain: true,
+  });
+  assert.equal(afterReservedEnv.sentMails.length, 0);
+  assert.equal(
+    (JSON.parse(afterReservedEnv.store.get(webhookKeyFor("msg_after_reserved"))!) as { s: string }).s,
+    "RESERVED",
+  );
+  const afterResRetry = await makeSignedEvent({
+    webhookId: "msg_after_reserved",
+    nonce: nonceHex(1005),
+  });
+  assert.deepEqual(afterReservedEnv.parseOutput(afterReservedEnv.api.doPost(afterResRetry.event)), {
+    ok: false,
+    error: "webhook_in_progress",
+    uncertain: true,
+  });
+  assert.equal(afterReservedEnv.sentMails.length, 0);
+
+  // 4. Failure during transition to DELIVERED (after MailApp returns) -> uncertain:true, leaves SENDING.
+  const failDeliveredEnv = createMockAppsScriptEnv({
+    onSetProperty: (_key, val) => {
+      if (val.includes('"DELIVERED"')) {
+        throw new Error("DELIVERED write failed");
+      }
+    },
+  });
+  const delReq = await makeSignedEvent({ webhookId: "msg_fail_delivered", nonce: nonceHex(1006) });
+  assert.deepEqual(failDeliveredEnv.parseOutput(failDeliveredEnv.api.doPost(delReq.event)), {
+    ok: false,
+    error: "post_send_state_persist_failed",
+    uncertain: true,
+  });
+  assert.equal(failDeliveredEnv.sentMails.length, 1);
+  assert.equal(
+    (JSON.parse(failDeliveredEnv.store.get(webhookKeyFor("msg_fail_delivered"))!) as { s: string }).s,
+    "SENDING",
+  );
+  const delRetry = await makeSignedEvent({
+    webhookId: "msg_fail_delivered",
+    nonce: nonceHex(1007),
+  });
+  assert.deepEqual(failDeliveredEnv.parseOutput(failDeliveredEnv.api.doPost(delRetry.event)), {
+    ok: false,
+    error: "webhook_in_progress",
+    uncertain: true,
+  });
+  assert.equal(failDeliveredEnv.sentMails.length, 1);
+
+  // 5. Failure during transition to UNCERTAIN (after MailApp throws) -> uncertain:true, leaves SENDING.
+  const failUncertainEnv = createMockAppsScriptEnv({
+    onSendEmail: () => {
+      throw new Error("MailApp transport error");
+    },
+    onSetProperty: (_key, val) => {
+      if (val.includes('"UNCERTAIN"')) {
+        throw new Error("UNCERTAIN write failed");
+      }
+    },
+  });
+  const uncReq = await makeSignedEvent({ webhookId: "msg_fail_uncertain", nonce: nonceHex(1008) });
+  assert.deepEqual(failUncertainEnv.parseOutput(failUncertainEnv.api.doPost(uncReq.event)), {
+    ok: false,
+    error: "mail_delivery_uncertain",
+    uncertain: true,
+  });
+  assert.equal(
+    (JSON.parse(failUncertainEnv.store.get(webhookKeyFor("msg_fail_uncertain"))!) as { s: string }).s,
+    "SENDING",
+  );
+  const uncRetry = await makeSignedEvent({
+    webhookId: "msg_fail_uncertain",
+    nonce: nonceHex(1009),
+  });
+  assert.deepEqual(failUncertainEnv.parseOutput(failUncertainEnv.api.doPost(uncRetry.event)), {
+    ok: false,
+    error: "webhook_in_progress",
+    uncertain: true,
+  });
+
+  // 6. Failure during reconcileWebhookRecord write reports uncertain:true.
+  const failReconcileEnv = createMockAppsScriptEnv({
+    initialProps: {
+      [webhookKeyFor("msg_rec_fail")]: JSON.stringify({
+        s: "UNCERTAIN",
+        t: TEST_BASE_SEC,
+        u: TEST_BASE_SEC,
+      }),
+    },
+    onSetProperty: () => {
+      throw new Error("Reconcile write failed");
+    },
+  });
+  const recFail = failReconcileEnv.api.reconcileWebhookRecord("msg_rec_fail", "DELIVERED");
+  assert.deepEqual({ ...recFail }, {
+    ok: false,
+    error: "reconcile_write_uncertain",
+    uncertain: true,
+  });
+});
+
+test("Issue B regression: corrupt recipient and global rate-limit states fail closed without overwriting", async () => {
+  const recKey = recipientKeyFor(TEST_EMAIL);
+  const todayKey = new Date(TEST_BASE_SEC * 1000).toISOString().slice(0, 10);
+  const futureDayKey = new Date((TEST_BASE_SEC + 86400 * 3) * 1000).toISOString().slice(0, 10);
+
+  const corruptRecipientCases: Array<{ name: string; raw: string }> = [
+    { name: "malformed json", raw: "[not-json" },
+    { name: "empty string", raw: "" },
+    { name: "wrong data type (object)", raw: JSON.stringify({ count: 1 }) },
+    { name: "string timestamp entry", raw: JSON.stringify([String(TEST_BASE_SEC)]) },
+    { name: "negative timestamp", raw: JSON.stringify([-10]) },
+    { name: "non-integer timestamp", raw: JSON.stringify([TEST_BASE_SEC + 0.5]) },
+    { name: "future timestamp beyond skew", raw: JSON.stringify([TEST_BASE_SEC + 301]) },
+  ];
+
+  for (let i = 0; i < corruptRecipientCases.length; i++) {
+    const tc = corruptRecipientCases[i];
+    const env = createMockAppsScriptEnv({
+      initialProps: { [recKey]: tc.raw },
+    });
+    const req = await makeSignedEvent({
+      webhookId: `msg_corrupt_rec_${i}`,
+      nonce: nonceHex(1100 + i),
+    });
+    const res = env.parseOutput(env.api.doPost(req.event));
+    assert.deepEqual(res, { ok: false, error: "rate_limit_state_corrupt", uncertain: false }, tc.name);
+    assert.equal(env.sentMails.length, 0, tc.name);
+    // Stored corrupted data must NOT be overwritten or deleted by request or cleanup.
+    assert.equal(env.store.get(recKey), tc.raw, tc.name);
+    assert.equal(env.store.has(webhookKeyFor(`msg_corrupt_rec_${i}`)), false, tc.name);
+    env.api.cleanupExpiredRecords();
+    assert.equal(env.store.get(recKey), tc.raw, `${tc.name} after cleanup`);
+  }
+
+  const corruptGlobalCases: Array<{ name: string; raw: string }> = [
+    { name: "malformed global json", raw: "{broken" },
+    { name: "global array instead of object", raw: "[]" },
+    { name: "missing global fields", raw: JSON.stringify({ m: [], h: [] }) },
+    { name: "extra global field", raw: JSON.stringify({ m: [], h: [], dk: todayKey, dc: 0, extra: 1 }) },
+    { name: "invalid minute array", raw: JSON.stringify({ m: "nope", h: [], dk: todayKey, dc: 0 }) },
+    { name: "invalid hour array entry", raw: JSON.stringify({ m: [], h: [TEST_BASE_SEC + 999], dk: todayKey, dc: 0 }) },
+    { name: "negative daily counter", raw: JSON.stringify({ m: [], h: [], dk: todayKey, dc: -1 }) },
+    { name: "non-integer daily counter", raw: JSON.stringify({ m: [], h: [], dk: todayKey, dc: 1.5 }) },
+    { name: "invalid calendar day key", raw: JSON.stringify({ m: [], h: [], dk: "2025-02-31", dc: 0 }) },
+    { name: "future day key", raw: JSON.stringify({ m: [], h: [], dk: futureDayKey, dc: 0 }) },
+  ];
+
+  for (let i = 0; i < corruptGlobalCases.length; i++) {
+    const tc = corruptGlobalCases[i];
+    const env = createMockAppsScriptEnv({
+      initialProps: { "g:rate": tc.raw },
+    });
+    const req = await makeSignedEvent({
+      webhookId: `msg_corrupt_glob_${i}`,
+      nonce: nonceHex(1200 + i),
+    });
+    const res = env.parseOutput(env.api.doPost(req.event));
+    assert.deepEqual(res, { ok: false, error: "rate_limit_state_corrupt", uncertain: false }, tc.name);
+    assert.equal(env.sentMails.length, 0, tc.name);
+    assert.equal(env.store.get("g:rate"), tc.raw, tc.name);
+    assert.equal(env.store.has(webhookKeyFor(`msg_corrupt_glob_${i}`)), false, tc.name);
+  }
+
+  // Owner-only diagnostic & targeted recovery helpers never leak secrets or delete healthy buckets.
+  const healthyRecKey = recipientKeyFor("healthy@example.test");
+  const recoveryEnv = createMockAppsScriptEnv({
+    initialProps: {
+      [recKey]: "[broken",
+      [healthyRecKey]: JSON.stringify([TEST_BASE_SEC]),
+      "g:rate": "{corrupt",
+    },
+  });
+  const diag = recoveryEnv.api.diagnoseRateLimitState();
+  assert.deepEqual({ ...diag }, {
+    globalState: "CORRUPT",
+    globalReason: "malformed_json",
+    validRecipientBuckets: 1,
+    corruptRecipientBuckets: 1,
+  });
+  assert.equal(JSON.stringify(diag).includes(TEST_EMAIL), false);
+  assert.equal(JSON.stringify(diag).includes(TEST_HMAC_SECRET), false);
+
+  // Without confirmation token, recovery refuses.
+  assert.deepEqual(
+    { ...recoveryEnv.api.resetCorruptRateLimitState("GLOBAL", "WRONG") },
+    { ok: false, error: "confirmation_required" },
+  );
+  // Clears only corrupt global and corrupt recipient buckets, keeping healthy bucket intact.
+  assert.deepEqual(
+    { ...recoveryEnv.api.resetCorruptRateLimitState("GLOBAL", "CONFIRM_RESET_CORRUPT_RATE_LIMITS") },
+    { ok: true, clearedGlobal: true, clearedRecipientBuckets: 0 },
+  );
+  assert.deepEqual(
+    {
+      ...recoveryEnv.api.resetCorruptRateLimitState(
+        "CORRUPT_RECIPIENTS",
+        "CONFIRM_RESET_CORRUPT_RATE_LIMITS",
+      ),
+    },
+    { ok: true, clearedGlobal: false, clearedRecipientBuckets: 1 },
+  );
+  assert.equal(recoveryEnv.store.has(recKey), false);
+  assert.equal(recoveryEnv.store.has("g:rate"), false);
+  assert.equal(recoveryEnv.store.has(healthyRecKey), true);
+
+  // Refuses to wipe a healthy global counter.
+  const afterSendReq = await makeSignedEvent({
+    webhookId: "msg_after_recovery",
+    nonce: nonceHex(1300),
+  });
+  assert.deepEqual(recoveryEnv.parseOutput(recoveryEnv.api.doPost(afterSendReq.event)), {
+    ok: true,
+  });
+  assert.deepEqual(
+    { ...recoveryEnv.api.resetCorruptRateLimitState("GLOBAL", "CONFIRM_RESET_CORRUPT_RATE_LIMITS") },
+    { ok: false, error: "global_state_not_corrupt" },
+  );
 });

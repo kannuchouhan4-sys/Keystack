@@ -84,8 +84,16 @@ var KEYSTACK_NUMERIC_OTP_REGEX_ = /^\d{6}$/;
 var KEYSTACK_NONCE_REGEX_ = /^[a-f0-9]{32}$/;
 var KEYSTACK_HEX_SIG_REGEX_ = /^[a-f0-9]{64}$/;
 var KEYSTACK_INT_SECONDS_REGEX_ = /^\d+$/;
+var KEYSTACK_UTC_DAY_KEY_REGEX_ = /^\d{4}-\d{2}-\d{2}$/;
 var KEYSTACK_EMAIL_BASIC_REGEX_ = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 var KEYSTACK_CONTROL_OR_WS_REGEX_ = /[\s\u0000-\u001F\u007F]/;
+
+var KEYSTACK_GLOBAL_RATE_KEYS_ = {
+  m: true,
+  h: true,
+  dk: true,
+  dc: true,
+};
 
 var KEYSTACK_DAY_SECONDS_ = 86400;
 var KEYSTACK_HOUR_SECONDS_ = 3600;
@@ -284,7 +292,13 @@ function doPost(e) {
  */
 function getMailerStatus() {
   var props = PropertiesService.getScriptProperties();
+  var config = loadConfig_(props);
+  var tolerance = config.ok
+    ? config.timestampToleranceSeconds
+    : KEYSTACK_DEFAULT_TIMESTAMP_TOLERANCE_SEC_;
   var all = props.getProperties();
+  var nowSeconds = currentEpochSeconds_();
+  var dayKey = utcDayKey_(nowSeconds);
   var counts = {
     RESERVED: 0,
     SENDING: 0,
@@ -293,6 +307,7 @@ function getMailerStatus() {
     CORRUPT: 0,
     NONCES: 0,
     RECIPIENT_BUCKETS: 0,
+    CORRUPT_RECIPIENT_BUCKETS: 0,
     TOTAL_KEYS: 0,
   };
 
@@ -304,7 +319,7 @@ function getMailerStatus() {
       var rec = parseWebhookRecord_(all[k]);
       if (!rec) {
         counts.CORRUPT += 1;
-      } else if (counts.hasOwnProperty(rec.s)) {
+      } else if (hasOwn_(counts, rec.s)) {
         counts[rec.s] += 1;
       } else {
         counts.CORRUPT += 1;
@@ -313,22 +328,175 @@ function getMailerStatus() {
       counts.NONCES += 1;
     } else if (k.indexOf(KEYSTACK_RECIPIENT_PREFIX_) === 0) {
       counts.RECIPIENT_BUCKETS += 1;
+      var recRate = parseTimestampListResult_(
+        true,
+        all[k],
+        nowSeconds,
+        KEYSTACK_DAY_SECONDS_,
+        tolerance
+      );
+      if (!recRate.ok) {
+        counts.CORRUPT_RECIPIENT_BUCKETS += 1;
+      }
     }
   }
+
+  var globalRate = parseGlobalRateStateResult_(
+    hasOwn_(all, KEYSTACK_GLOBAL_RATE_KEY_),
+    all[KEYSTACK_GLOBAL_RATE_KEY_],
+    nowSeconds,
+    dayKey,
+    tolerance
+  );
 
   var secret = props.getProperty("KEYSTACK_MAILER_HMAC_SECRET") || "";
   return {
     hmacSecretConfigured: utf8ByteLength_(secret) >= KEYSTACK_MIN_HMAC_SECRET_BYTES_,
     hmacSecretByteLength: utf8ByteLength_(secret),
     remainingDailyMailQuota: safeRemainingQuota_(),
+    globalRateStateCorrupt: !globalRate.ok,
     counts: counts,
   };
 }
 
 /**
+ * Owner-only diagnostic helper for inspecting rate-limit integrity without exposing recipient
+ * emails, OTPs, HMAC secrets, hashed keys, or request payloads. Never exposed over HTTP.
+ */
+function diagnoseRateLimitState() {
+  var props = PropertiesService.getScriptProperties();
+  var config = loadConfig_(props);
+  var tolerance = config.ok
+    ? config.timestampToleranceSeconds
+    : KEYSTACK_DEFAULT_TIMESTAMP_TOLERANCE_SEC_;
+  var all = props.getProperties();
+  var nowSeconds = currentEpochSeconds_();
+  var dayKey = utcDayKey_(nowSeconds);
+
+  var globalPresent = hasOwn_(all, KEYSTACK_GLOBAL_RATE_KEY_);
+  var globalCheck = parseGlobalRateStateResult_(
+    globalPresent,
+    all[KEYSTACK_GLOBAL_RATE_KEY_],
+    nowSeconds,
+    dayKey,
+    tolerance
+  );
+
+  var validRecipients = 0;
+  var corruptRecipients = 0;
+  var keys = Object.keys(all);
+  for (var i = 0; i < keys.length; i++) {
+    var k = keys[i];
+    if (k.indexOf(KEYSTACK_RECIPIENT_PREFIX_) === 0) {
+      var res = parseTimestampListResult_(
+        true,
+        all[k],
+        nowSeconds,
+        KEYSTACK_DAY_SECONDS_,
+        tolerance
+      );
+      if (res.ok) {
+        validRecipients += 1;
+      } else {
+        corruptRecipients += 1;
+      }
+    }
+  }
+
+  return {
+    globalState: !globalPresent ? "MISSING" : (globalCheck.ok ? "VALID" : "CORRUPT"),
+    globalReason: globalCheck.ok ? null : globalCheck.reason,
+    validRecipientBuckets: validRecipients,
+    corruptRecipientBuckets: corruptRecipients,
+  };
+}
+
+/**
+ * Owner-only recovery helper for clearing ONLY confirmed-corrupt rate-limit entries after
+ * manual investigation. Never deletes healthy rate counters, webhook records, or nonces.
+ * Never exposed over HTTP.
+ *
+ * @param {string} target "GLOBAL" or "CORRUPT_RECIPIENTS"
+ * @param {string} confirmToken Must be exactly "CONFIRM_RESET_CORRUPT_RATE_LIMITS".
+ */
+function resetCorruptRateLimitState(target, confirmToken) {
+  if (confirmToken !== "CONFIRM_RESET_CORRUPT_RATE_LIMITS") {
+    return { ok: false, error: "confirmation_required" };
+  }
+  if (target !== "GLOBAL" && target !== "CORRUPT_RECIPIENTS") {
+    return { ok: false, error: "invalid_target" };
+  }
+
+  var props = PropertiesService.getScriptProperties();
+  var config = loadConfig_(props);
+  var tolerance = config.ok
+    ? config.timestampToleranceSeconds
+    : KEYSTACK_DEFAULT_TIMESTAMP_TOLERANCE_SEC_;
+  var lockTimeout = config.ok ? config.lockTimeoutMs : KEYSTACK_DEFAULT_LOCK_TIMEOUT_MS_;
+
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(lockTimeout)) {
+    return { ok: false, error: "lock_timeout" };
+  }
+
+  try {
+    var all = props.getProperties();
+    var nowSeconds = currentEpochSeconds_();
+    var dayKey = utcDayKey_(nowSeconds);
+    var clearedGlobal = false;
+    var clearedRecipientBuckets = 0;
+
+    if (target === "GLOBAL") {
+      if (!hasOwn_(all, KEYSTACK_GLOBAL_RATE_KEY_)) {
+        return { ok: false, error: "global_state_missing" };
+      }
+      var globalCheck = parseGlobalRateStateResult_(
+        true,
+        all[KEYSTACK_GLOBAL_RATE_KEY_],
+        nowSeconds,
+        dayKey,
+        tolerance
+      );
+      if (globalCheck.ok) {
+        return { ok: false, error: "global_state_not_corrupt" };
+      }
+      props.deleteProperty(KEYSTACK_GLOBAL_RATE_KEY_);
+      clearedGlobal = true;
+    } else {
+      var keys = Object.keys(all);
+      for (var i = 0; i < keys.length; i++) {
+        var k = keys[i];
+        if (k.indexOf(KEYSTACK_RECIPIENT_PREFIX_) !== 0) continue;
+        var res = parseTimestampListResult_(
+          true,
+          all[k],
+          nowSeconds,
+          KEYSTACK_DAY_SECONDS_,
+          tolerance
+        );
+        if (!res.ok) {
+          props.deleteProperty(k);
+          clearedRecipientBuckets += 1;
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      clearedGlobal: clearedGlobal,
+      clearedRecipientBuckets: clearedRecipientBuckets,
+    };
+  } catch (_err) {
+    return { ok: false, error: "rate_limit_recovery_failed" };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
  * Operator helper (can also be bound to a daily time-driven trigger).
- * Safely deletes strictly expired DELIVERED records, expired nonces, and stale rate buckets.
- * NEVER deletes RESERVED, SENDING, or UNCERTAIN records.
+ * Safely deletes strictly expired DELIVERED records, expired nonces, and stale VALID rate buckets.
+ * NEVER deletes RESERVED, SENDING, UNCERTAIN, or corrupt records.
  */
 function cleanupExpiredRecords() {
   var props = PropertiesService.getScriptProperties();
@@ -355,14 +523,16 @@ function cleanupExpiredRecords() {
       props.deleteProperty(expiredKeys[i]);
     }
     return { ok: true, deletedCount: expiredKeys.length };
+  } catch (_err) {
+    return { ok: false, error: "cleanup_failed" };
   } finally {
     lock.releaseLock();
   }
 }
 
 /**
- * Operator helper for manually reconciling an UNCERTAIN or interrupted SENDING webhook record
- * AFTER inspecting Gmail Sent Mail. Never exposed over HTTP.
+ * Operator helper for manually reconciling an UNCERTAIN or interrupted RESERVED/SENDING webhook
+ * record AFTER inspecting Gmail Sent Mail. Never exposed over HTTP.
  *
  * @param {string} webhookId Exact original Supabase webhook-id.
  * @param {string} resolution "DELIVERED" (confirm sent; block future retries) or "CLEAR"
@@ -384,6 +554,7 @@ function reconcileWebhookRecord(webhookId, resolution) {
     return { ok: false, error: "lock_timeout" };
   }
 
+  var writeStarted = false;
   try {
     var webhookKey = KEYSTACK_WEBHOOK_PREFIX_ + sha256Hex32_(webhookId);
     var raw = props.getProperty(webhookKey);
@@ -394,10 +565,15 @@ function reconcileWebhookRecord(webhookId, resolution) {
     if (!rec) {
       return { ok: false, error: "corrupt_record" };
     }
-    if (rec.s !== KEYSTACK_STATE_UNCERTAIN_ && rec.s !== KEYSTACK_STATE_SENDING_) {
+    if (
+      rec.s !== KEYSTACK_STATE_RESERVED_ &&
+      rec.s !== KEYSTACK_STATE_UNCERTAIN_ &&
+      rec.s !== KEYSTACK_STATE_SENDING_
+    ) {
       return { ok: false, error: "record_not_reconcilable", currentState: rec.s };
     }
     var nowSeconds = currentEpochSeconds_();
+    writeStarted = true;
     if (resolution === "DELIVERED") {
       props.setProperty(
         webhookKey,
@@ -407,6 +583,12 @@ function reconcileWebhookRecord(webhookId, resolution) {
     }
     props.deleteProperty(webhookKey);
     return { ok: true, state: "CLEARED" };
+  } catch (_err) {
+    return {
+      ok: false,
+      error: writeStarted ? "reconcile_write_uncertain" : "reconcile_failed",
+      uncertain: writeStarted,
+    };
   } finally {
     lock.releaseLock();
   }
@@ -693,10 +875,16 @@ function reserveDelivery_(props, config, webhookKey, nonceKey, recipientKey, now
     return { ok: false, error: "lock_timeout", uncertain: false };
   }
 
+  // Tracks whether any persistent reservation mutation has started for THIS delivery attempt.
+  // Once true, any thrown error leaves ScriptProperties potentially mutated (partial or full
+  // reservation) and MUST fail closed with `uncertain: true` without claiming rollback.
+  var reservationWriteStarted = false;
+
   try {
     var all = props.getProperties();
 
-    // 1. Opportunistic safe cleanup (NEVER touches RESERVED, SENDING, or UNCERTAIN records).
+    // 1. Opportunistic safe cleanup (NEVER touches RESERVED, SENDING, UNCERTAIN, or corrupt
+    //    records; executes before any reservation write starts).
     var expiredKeys = findExpiredSafeKeys_(
       all,
       nowSeconds,
@@ -710,7 +898,7 @@ function reserveDelivery_(props, config, webhookKey, nonceKey, recipientKey, now
     }
 
     // 2. Durable webhook_id deduplication.
-    if (all.hasOwnProperty(webhookKey)) {
+    if (hasOwn_(all, webhookKey)) {
       var existing = parseWebhookRecord_(all[webhookKey]);
       if (!existing) {
         return { ok: false, error: "webhook_uncertain", uncertain: true };
@@ -728,7 +916,7 @@ function reserveDelivery_(props, config, webhookKey, nonceKey, recipientKey, now
     }
 
     // 3. Durable nonce replay protection.
-    if (all.hasOwnProperty(nonceKey)) {
+    if (hasOwn_(all, nonceKey)) {
       return { ok: false, error: "replayed_nonce", uncertain: false };
     }
 
@@ -738,8 +926,18 @@ function reserveDelivery_(props, config, webhookKey, nonceKey, recipientKey, now
       return { ok: false, error: "quota_exhausted", uncertain: false };
     }
 
-    // 5. Per-recipient throttling (checks BEFORE writing reservation or nonce).
-    var recipientHistory = parseTimestampList_(all[recipientKey], nowSeconds, KEYSTACK_DAY_SECONDS_);
+    // 5. Per-recipient throttling (strictly fails closed on corrupt state; checks BEFORE writes).
+    var recipientResult = parseTimestampListResult_(
+      hasOwn_(all, recipientKey),
+      all[recipientKey],
+      nowSeconds,
+      KEYSTACK_DAY_SECONDS_,
+      config.timestampToleranceSeconds
+    );
+    if (!recipientResult.ok) {
+      return { ok: false, error: "rate_limit_state_corrupt", uncertain: false };
+    }
+    var recipientHistory = recipientResult.value;
     var recipientInWindow = countRecent_(recipientHistory, nowSeconds, config.recipientWindowSeconds);
     if (
       recipientInWindow >= config.recipientWindowMax ||
@@ -748,9 +946,19 @@ function reserveDelivery_(props, config, webhookKey, nonceKey, recipientKey, now
       return { ok: false, error: "rate_limited", uncertain: false };
     }
 
-    // 6. Global throttling (minute, hour, UTC day).
+    // 6. Global throttling (minute, hour, UTC day; strictly fails closed on corrupt state).
     var dayKey = utcDayKey_(nowSeconds);
-    var globalState = parseGlobalRateState_(all[KEYSTACK_GLOBAL_RATE_KEY_], nowSeconds, dayKey);
+    var globalResult = parseGlobalRateStateResult_(
+      hasOwn_(all, KEYSTACK_GLOBAL_RATE_KEY_),
+      all[KEYSTACK_GLOBAL_RATE_KEY_],
+      nowSeconds,
+      dayKey,
+      config.timestampToleranceSeconds
+    );
+    if (!globalResult.ok) {
+      return { ok: false, error: "rate_limit_state_corrupt", uncertain: false };
+    }
+    var globalState = globalResult.value;
     var globalInMinute = countRecent_(globalState.m, nowSeconds, KEYSTACK_MINUTE_SECONDS_);
     var globalInHour = countRecent_(globalState.h, nowSeconds, KEYSTACK_HOUR_SECONDS_);
     if (
@@ -761,9 +969,9 @@ function reserveDelivery_(props, config, webhookKey, nonceKey, recipientKey, now
       return { ok: false, error: "rate_limited", uncertain: false };
     }
 
-    // 7. Fail-closed bounded storage check (never evicts active or UNCERTAIN records).
-    var newKeysNeeded = 2 + (all.hasOwnProperty(recipientKey) ? 0 : 1) +
-      (all.hasOwnProperty(KEYSTACK_GLOBAL_RATE_KEY_) ? 0 : 1);
+    // 7. Fail-closed bounded storage check (never evicts active, UNCERTAIN, or corrupt records).
+    var newKeysNeeded = 2 + (hasOwn_(all, recipientKey) ? 0 : 1) +
+      (hasOwn_(all, KEYSTACK_GLOBAL_RATE_KEY_) ? 0 : 1);
     if (activeKeyCount + newKeysNeeded > config.maxTrackedProperties) {
       return { ok: false, error: "storage_capacity_reached", uncertain: false };
     }
@@ -783,6 +991,8 @@ function reserveDelivery_(props, config, webhookKey, nonceKey, recipientKey, now
     batch[nonceKey] = String(nowSeconds);
     batch[recipientKey] = JSON.stringify(recipientHistory);
     batch[KEYSTACK_GLOBAL_RATE_KEY_] = JSON.stringify(globalState);
+
+    reservationWriteStarted = true;
     props.setProperties(batch, false);
 
     // 9. Advance explicitly to SENDING before releasing ScriptLock.
@@ -797,7 +1007,14 @@ function reserveDelivery_(props, config, webhookKey, nonceKey, recipientKey, now
 
     return { ok: true, createdAt: nowSeconds };
   } catch (_err) {
-    return { ok: false, error: "reservation_failed", uncertain: false };
+    // Only failures strictly before `reservationWriteStarted` are safe to classify as definite
+    // pre-send rejections. After mutation begins, assume ScriptProperties may hold a partial or
+    // full reservation and block automatic retry.
+    return {
+      ok: false,
+      error: reservationWriteStarted ? "reservation_uncertain" : "reservation_failed",
+      uncertain: reservationWriteStarted,
+    };
   } finally {
     lock.releaseLock();
   }
@@ -806,7 +1023,7 @@ function reserveDelivery_(props, config, webhookKey, nonceKey, recipientKey, now
 function finalizeDelivery_(props, config, webhookKey, createdAt, finishSeconds, mailSucceeded) {
   var lock = LockService.getScriptLock();
   if (!lock.tryLock(config.lockTimeoutMs)) {
-    return { ok: false, error: "post_send_lock_timeout" };
+    return { ok: false, error: "post_send_lock_timeout", uncertain: true };
   }
   try {
     props.setProperty(
@@ -819,7 +1036,7 @@ function finalizeDelivery_(props, config, webhookKey, createdAt, finishSeconds, 
     );
     return { ok: true };
   } catch (_err) {
-    return { ok: false, error: "post_send_write_failed" };
+    return { ok: false, error: "post_send_write_failed", uncertain: true };
   } finally {
     lock.releaseLock();
   }
@@ -841,12 +1058,19 @@ function findExpiredSafeKeys_(allProps, nowSeconds, deliveredRetentionSec, toler
       }
     } else if (k.indexOf(KEYSTACK_NONCE_PREFIX_) === 0) {
       var ts = Number(allProps[k]);
-      if (isFinite(ts) && nowSeconds - ts >= nonceRetentionSec) {
+      if (isFinite(ts) && ts > 0 && nowSeconds - ts >= nonceRetentionSec) {
         expired.push(k);
       }
     } else if (k.indexOf(KEYSTACK_RECIPIENT_PREFIX_) === 0) {
-      var list = parseTimestampList_(allProps[k], nowSeconds, KEYSTACK_DAY_SECONDS_);
-      if (list.length === 0) {
+      // Skip corrupt recipient rate-limit buckets so they are NEVER silently reset by cleanup.
+      var listRes = parseTimestampListResult_(
+        true,
+        allProps[k],
+        nowSeconds,
+        KEYSTACK_DAY_SECONDS_,
+        toleranceSec
+      );
+      if (listRes.ok && listRes.value.length === 0) {
         expired.push(k);
       }
     }
@@ -874,56 +1098,139 @@ function parseWebhookRecord_(raw) {
   }
 }
 
-function parseTimestampList_(raw, nowSeconds, maxAgeSeconds) {
-  if (typeof raw !== "string" || raw.length === 0) return [];
+function parseTimestampListResult_(isPresent, raw, nowSeconds, maxAgeSeconds, maxClockSkewSec) {
+  if (!isPresent) {
+    return { ok: true, value: [] };
+  }
+  if (typeof raw !== "string" || raw.length === 0) {
+    return { ok: false, reason: "empty_or_non_string" };
+  }
+  var arr;
   try {
-    var arr = JSON.parse(raw);
-    if (!Array.isArray(arr)) return [];
-    var out = [];
-    for (var i = 0; i < arr.length; i++) {
-      var ts = Number(arr[i]);
-      if (isFinite(ts) && ts > 0 && nowSeconds - ts < maxAgeSeconds) {
-        out.push(ts);
-      }
+    arr = JSON.parse(raw);
+  } catch (_err) {
+    return { ok: false, reason: "malformed_json" };
+  }
+  return filterRecentResult_(arr, nowSeconds, maxAgeSeconds, maxClockSkewSec);
+}
+
+function parseGlobalRateStateResult_(isPresent, raw, nowSeconds, currentDayKey, maxClockSkewSec) {
+  if (!isPresent) {
+    return { ok: true, value: { m: [], h: [], dk: currentDayKey, dc: 0 } };
+  }
+  if (typeof raw !== "string" || raw.length === 0) {
+    return { ok: false, reason: "empty_or_non_string" };
+  }
+  var obj;
+  try {
+    obj = JSON.parse(raw);
+  } catch (_err) {
+    return { ok: false, reason: "malformed_json" };
+  }
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+    return { ok: false, reason: "invalid_type" };
+  }
+
+  var keys = Object.keys(obj);
+  if (keys.length !== 4) {
+    return { ok: false, reason: "unexpected_fields" };
+  }
+  for (var i = 0; i < keys.length; i++) {
+    if (!hasOwn_(KEYSTACK_GLOBAL_RATE_KEYS_, keys[i])) {
+      return { ok: false, reason: "unexpected_fields" };
     }
-    return out;
-  } catch (_err) {
-    return [];
   }
-}
 
-function parseGlobalRateState_(raw, nowSeconds, currentDayKey) {
-  var empty = { m: [], h: [], dk: currentDayKey, dc: 0 };
-  if (typeof raw !== "string" || raw.length === 0) return empty;
-  try {
-    var obj = JSON.parse(raw);
-    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return empty;
-    var mList = filterRecent_(obj.m, nowSeconds, KEYSTACK_MINUTE_SECONDS_);
-    var hList = filterRecent_(obj.h, nowSeconds, KEYSTACK_HOUR_SECONDS_);
-    var dayCount = obj.dk === currentDayKey && isFinite(Number(obj.dc)) && Number(obj.dc) >= 0
-      ? Math.floor(Number(obj.dc))
-      : 0;
-    return {
-      m: mList,
-      h: hList,
+  var mRes = filterRecentResult_(obj.m, nowSeconds, KEYSTACK_MINUTE_SECONDS_, maxClockSkewSec);
+  if (!mRes.ok) {
+    return { ok: false, reason: "invalid_minute_bucket" };
+  }
+  var hRes = filterRecentResult_(obj.h, nowSeconds, KEYSTACK_HOUR_SECONDS_, maxClockSkewSec);
+  if (!hRes.ok) {
+    return { ok: false, reason: "invalid_hour_bucket" };
+  }
+
+  var dkStartSec = parseUtcDayKeyStartSeconds_(obj.dk);
+  if (dkStartSec === null) {
+    return { ok: false, reason: "invalid_day_key" };
+  }
+  // Reject day keys strictly ahead of permitted clock skew (future-dated global state).
+  var maxAllowedDayKey = utcDayKey_(nowSeconds + maxClockSkewSec);
+  if (obj.dk > maxAllowedDayKey) {
+    return { ok: false, reason: "future_day_key" };
+  }
+
+  if (
+    typeof obj.dc !== "number" ||
+    !isFinite(obj.dc) ||
+    Math.floor(obj.dc) !== obj.dc ||
+    obj.dc < 0
+  ) {
+    return { ok: false, reason: "invalid_day_count" };
+  }
+
+  var effectiveDayCount = obj.dk === currentDayKey ? obj.dc : 0;
+  return {
+    ok: true,
+    value: {
+      m: mRes.value,
+      h: hRes.value,
       dk: currentDayKey,
-      dc: dayCount,
-    };
-  } catch (_err) {
-    return empty;
-  }
+      dc: effectiveDayCount,
+    },
+  };
 }
 
-function filterRecent_(arr, nowSeconds, windowSeconds) {
-  if (!Array.isArray(arr)) return [];
+function filterRecentResult_(arr, nowSeconds, windowSeconds, maxClockSkewSec) {
+  if (!Array.isArray(arr)) {
+    return { ok: false, reason: "not_an_array" };
+  }
   var out = [];
+  var maxAllowedTs = nowSeconds + maxClockSkewSec;
   for (var i = 0; i < arr.length; i++) {
-    var ts = Number(arr[i]);
-    if (isFinite(ts) && ts > 0 && nowSeconds - ts < windowSeconds) {
+    var ts = arr[i];
+    if (
+      typeof ts !== "number" ||
+      !isFinite(ts) ||
+      Math.floor(ts) !== ts ||
+      ts <= 0
+    ) {
+      return { ok: false, reason: "invalid_timestamp_entry" };
+    }
+    if (ts > maxAllowedTs) {
+      return { ok: false, reason: "future_timestamp_entry" };
+    }
+    if (nowSeconds - ts < windowSeconds) {
       out.push(ts);
     }
   }
-  return out;
+  return { ok: true, value: out };
+}
+
+function parseUtcDayKeyStartSeconds_(dayKey) {
+  if (typeof dayKey !== "string" || !KEYSTACK_UTC_DAY_KEY_REGEX_.test(dayKey)) {
+    return null;
+  }
+  var parts = dayKey.split("-");
+  var y = Number(parts[0]);
+  var m = Number(parts[1]);
+  var d = Number(parts[2]);
+  if (m < 1 || m > 12 || d < 1 || d > 31) {
+    return null;
+  }
+  var epochMs = Date.UTC(y, m - 1, d);
+  if (!isFinite(epochMs)) {
+    return null;
+  }
+  var epochSec = Math.floor(epochMs / 1000);
+  if (utcDayKey_(epochSec) !== dayKey) {
+    return null;
+  }
+  return epochSec;
+}
+
+function hasOwn_(obj, key) {
+  return Object.prototype.hasOwnProperty.call(obj, key);
 }
 
 function countRecent_(timestamps, nowSeconds, windowSeconds) {
@@ -1013,6 +1320,8 @@ if (typeof module !== "undefined" && module.exports) {
     doGet: doGet,
     doPost: doPost,
     getMailerStatus: getMailerStatus,
+    diagnoseRateLimitState: diagnoseRateLimitState,
+    resetCorruptRateLimitState: resetCorruptRateLimitState,
     cleanupExpiredRecords: cleanupExpiredRecords,
     reconcileWebhookRecord: reconcileWebhookRecord,
     buildCanonicalMessage_: buildCanonicalMessage_,
