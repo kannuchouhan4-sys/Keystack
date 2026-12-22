@@ -634,7 +634,7 @@ class Milestone121ReliabilityTest {
             }
         )
 
-        assertEquals(RecoveryExportResult.Failed(RecoveryKeyExportHelper.SAFE_CLOSE_FAILURE), result)
+        assertEquals(RecoveryExportResult.Failed(RecoveryKeyExportHelper.SAFE_STREAM_CLOSE_FAILURE), result)
         assertEquals(listOf("sync", "streamClose", "targetClose"), events)
         assertZeroized(payload, "streamClose failure")
     }
@@ -669,9 +669,455 @@ class Milestone121ReliabilityTest {
             }
         )
 
-        assertEquals(RecoveryExportResult.Failed(RecoveryKeyExportHelper.SAFE_CLOSE_FAILURE), result)
+        assertEquals(RecoveryExportResult.Failed(RecoveryKeyExportHelper.SAFE_DESCRIPTOR_CLOSE_FAILURE), result)
         assertEquals(listOf("sync", "streamClose", "targetClose"), events)
         assertZeroized(payload, "descriptorClose failure")
+    }
+
+    @Test
+    fun recoveryKeyExport_nullStreamPlusSuccessfulDescriptorClose() {
+        val payload = newTestPayload()
+        val events = mutableListOf<String>()
+
+        val result = RecoveryKeyExportHelper.exportWithPayloadBytes(
+            payloadBytes = payload,
+            preflightInspector = {
+                events.add("preflight")
+                DestinationPreflightState.EMPTY
+            },
+            targetProvider = {
+                events.add("openTarget")
+                object : RecoveryExportTarget {
+                    override fun openOutputStream(): OutputStream? {
+                        events.add("openStreamNull")
+                        return null
+                    }
+
+                    override fun syncDescriptor(): RecoveryDescriptorSyncOutcome {
+                        events.add("sync")
+                        return RecoveryDescriptorSyncOutcome.SYNCED
+                    }
+
+                    override fun close() {
+                        events.add("targetClose")
+                    }
+                }
+            }
+        )
+
+        assertEquals(RecoveryExportResult.Failed(RecoveryKeyExportHelper.SAFE_NULL_STREAM_FAILURE), result)
+        assertEquals(listOf("preflight", "openTarget", "openStreamNull", "targetClose"), events)
+        assertZeroized(payload, "null stream with clean descriptor close")
+    }
+
+    @Test
+    fun recoveryKeyExport_nullStreamPlusDescriptorCloseFailureReportsBothCategoriesSafely() {
+        val key = "ZZZZ-YYYY-XXXX-WWWW-VVVV-UUUU-TTTT-SSSS"
+        val payload = newTestPayload(key)
+        val events = mutableListOf<String>()
+
+        val result = RecoveryKeyExportHelper.exportWithPayloadBytes(
+            payloadBytes = payload,
+            preflightInspector = {
+                events.add("preflight")
+                DestinationPreflightState.EMPTY
+            },
+            targetProvider = {
+                events.add("openTarget")
+                object : RecoveryExportTarget {
+                    override fun openOutputStream(): OutputStream? {
+                        events.add("openStreamNull")
+                        return null
+                    }
+
+                    override fun syncDescriptor(): RecoveryDescriptorSyncOutcome {
+                        events.add("sync")
+                        return RecoveryDescriptorSyncOutcome.SYNCED
+                    }
+
+                    override fun close() {
+                        events.add("targetClose")
+                        throw IOException("/private/provider/fd-close-secret-$key")
+                    }
+                }
+            }
+        )
+
+        assertEquals(RecoveryExportResult.Failed(RecoveryKeyExportHelper.SAFE_NULL_STREAM_AND_CLOSE_FAILURE), result)
+        val message = (result as RecoveryExportResult.Failed).safeMessage
+        assertTrue("Message must report missing writable stream", message.contains("writable stream", ignoreCase = true))
+        assertTrue("Message must report descriptor close failure", message.contains("descriptor", ignoreCase = true))
+        assertFalse(message.contains("/private/provider"))
+        assertFalse(message.contains(key))
+        assertEquals(listOf("preflight", "openTarget", "openStreamNull", "targetClose"), events)
+        assertZeroized(payload, "null stream plus descriptor close failure")
+    }
+
+    @Test
+    fun recoveryKeyExport_writeFailurePlusStreamCloseFailureReportsBothSafely() {
+        val key = "AAAA-1111-BBBB-2222-CCCC-3333-DDDD-4444"
+        val payload = newTestPayload(key)
+        val events = mutableListOf<String>()
+
+        val result = RecoveryKeyExportHelper.exportWithPayloadBytes(
+            payloadBytes = payload,
+            preflightInspector = { DestinationPreflightState.EMPTY },
+            targetProvider = {
+                object : RecoveryExportTarget {
+                    override fun openOutputStream(): OutputStream = object : OutputStream() {
+                        override fun write(b: Int) = Unit
+                        override fun write(b: ByteArray, off: Int, len: Int) {
+                            events.add("write")
+                            throw IOException("/secret/write/$key")
+                        }
+
+                        override fun close() {
+                            events.add("streamClose")
+                            throw IOException("/secret/stream-close/$key")
+                        }
+                    }
+
+                    override fun syncDescriptor(): RecoveryDescriptorSyncOutcome {
+                        events.add("sync")
+                        return RecoveryDescriptorSyncOutcome.SYNCED
+                    }
+
+                    override fun close() {
+                        events.add("targetClose")
+                    }
+                }
+            }
+        )
+
+        assertEquals(RecoveryExportResult.Failed(RecoveryKeyExportHelper.SAFE_EXPORT_AND_STREAM_CLOSE_FAILURE), result)
+        val message = (result as RecoveryExportResult.Failed).safeMessage
+        assertTrue(message.contains("saving", ignoreCase = true))
+        assertTrue(message.contains("output stream", ignoreCase = true))
+        assertFalse(message.contains("/secret/"))
+        assertFalse(message.contains(key))
+        assertEquals(listOf("write", "streamClose", "targetClose"), events)
+        assertZeroized(payload, "write plus streamClose failure")
+    }
+
+    @Test
+    fun recoveryKeyExport_flushFailurePlusDescriptorCloseFailureSkipsSyncAndReportsBoth() {
+        val payload = newTestPayload()
+        val events = mutableListOf<String>()
+
+        val result = RecoveryKeyExportHelper.exportWithPayloadBytes(
+            payloadBytes = payload,
+            preflightInspector = { DestinationPreflightState.EMPTY },
+            targetProvider = {
+                object : RecoveryExportTarget {
+                    override fun openOutputStream(): OutputStream = object : OutputStream() {
+                        override fun write(b: Int) = Unit
+                        override fun write(b: ByteArray, off: Int, len: Int) {
+                            events.add("write")
+                        }
+
+                        override fun flush() {
+                            events.add("flush")
+                            throw IOException("/internal/flush/failure")
+                        }
+
+                        override fun close() {
+                            events.add("streamClose")
+                        }
+                    }
+
+                    override fun syncDescriptor(): RecoveryDescriptorSyncOutcome {
+                        events.add("sync")
+                        return RecoveryDescriptorSyncOutcome.SYNCED
+                    }
+
+                    override fun close() {
+                        events.add("targetClose")
+                        throw IOException("/internal/descriptor/close")
+                    }
+                }
+            }
+        )
+
+        assertEquals(RecoveryExportResult.Failed(RecoveryKeyExportHelper.SAFE_EXPORT_AND_DESCRIPTOR_CLOSE_FAILURE), result)
+        assertFalse((result as RecoveryExportResult.Failed).safeMessage.contains("/internal/"))
+        assertEquals(listOf("write", "flush", "streamClose", "targetClose"), events)
+        assertZeroized(payload, "flush plus descriptorClose failure")
+    }
+
+    @Test
+    fun recoveryKeyExport_syncFailurePlusDescriptorCloseFailureReportsBothSafely() {
+        val payload = newTestPayload()
+        val events = mutableListOf<String>()
+
+        val result = RecoveryKeyExportHelper.exportWithPayloadBytes(
+            payloadBytes = payload,
+            preflightInspector = { DestinationPreflightState.EMPTY },
+            targetProvider = {
+                object : RecoveryExportTarget {
+                    override fun openOutputStream(): OutputStream = object : OutputStream() {
+                        override fun write(b: Int) = Unit
+                        override fun write(b: ByteArray, off: Int, len: Int) {
+                            events.add("write")
+                        }
+
+                        override fun flush() {
+                            events.add("flush")
+                        }
+
+                        override fun close() {
+                            events.add("streamClose")
+                        }
+                    }
+
+                    override fun syncDescriptor(): RecoveryDescriptorSyncOutcome {
+                        events.add("sync")
+                        throw SyncFailedException("/raw/sync/err")
+                    }
+
+                    override fun close() {
+                        events.add("targetClose")
+                        throw IOException("/raw/close/err")
+                    }
+                }
+            }
+        )
+
+        assertEquals(RecoveryExportResult.Failed(RecoveryKeyExportHelper.SAFE_SYNC_AND_DESCRIPTOR_CLOSE_FAILURE), result)
+        val message = (result as RecoveryExportResult.Failed).safeMessage
+        assertTrue(message.contains("synchronization failed", ignoreCase = true))
+        assertTrue(message.contains("descriptor", ignoreCase = true))
+        assertFalse(message.contains("/raw/"))
+        assertEquals(listOf("write", "flush", "sync", "streamClose", "targetClose"), events)
+        assertZeroized(payload, "sync plus descriptorClose failure")
+    }
+
+    @Test
+    fun recoveryKeyExport_multipleSimultaneousFailuresNeverReportSuccessOrLeakSecrets() {
+        val key = "MMMM-NNNN-OOOO-PPPP-QQQQ-RRRR-SSSS-TTTT"
+
+        // 1. Write + stream close + descriptor close
+        val writePayload = newTestPayload(key)
+        val writeEvents = mutableListOf<String>()
+        val writeAllFailed = RecoveryKeyExportHelper.exportWithPayloadBytes(
+            payloadBytes = writePayload,
+            preflightInspector = { DestinationPreflightState.EMPTY },
+            targetProvider = {
+                object : RecoveryExportTarget {
+                    override fun openOutputStream(): OutputStream = object : OutputStream() {
+                        override fun write(b: Int) = Unit
+                        override fun write(b: ByteArray, off: Int, len: Int) {
+                            writeEvents.add("write")
+                            throw IOException("raw-write-$key")
+                        }
+
+                        override fun close() {
+                            writeEvents.add("streamClose")
+                            throw IOException("raw-stream-$key")
+                        }
+                    }
+
+                    override fun syncDescriptor(): RecoveryDescriptorSyncOutcome {
+                        writeEvents.add("sync")
+                        return RecoveryDescriptorSyncOutcome.SYNCED
+                    }
+
+                    override fun close() {
+                        writeEvents.add("targetClose")
+                        throw IOException("raw-target-$key")
+                    }
+                }
+            }
+        )
+        assertEquals(RecoveryExportResult.Failed(RecoveryKeyExportHelper.SAFE_EXPORT_AND_BOTH_CLOSE_FAILURES), writeAllFailed)
+        assertFalse((writeAllFailed as RecoveryExportResult.Failed).safeMessage.contains("raw-"))
+        assertFalse(writeAllFailed.safeMessage.contains(key))
+        assertEquals(listOf("write", "streamClose", "targetClose"), writeEvents)
+        assertZeroized(writePayload, "write + both close failures")
+
+        // 2. Sync failed + stream close + descriptor close
+        val syncPayload = newTestPayload(key)
+        val syncEvents = mutableListOf<String>()
+        val syncAllFailed = RecoveryKeyExportHelper.exportWithPayloadBytes(
+            payloadBytes = syncPayload,
+            preflightInspector = { DestinationPreflightState.EMPTY },
+            targetProvider = {
+                object : RecoveryExportTarget {
+                    override fun openOutputStream(): OutputStream = object : OutputStream() {
+                        override fun write(b: Int) = Unit
+                        override fun write(b: ByteArray, off: Int, len: Int) {
+                            syncEvents.add("write")
+                        }
+
+                        override fun flush() {
+                            syncEvents.add("flush")
+                        }
+
+                        override fun close() {
+                            syncEvents.add("streamClose")
+                            throw IOException("raw-stream-$key")
+                        }
+                    }
+
+                    override fun syncDescriptor(): RecoveryDescriptorSyncOutcome {
+                        syncEvents.add("sync")
+                        return RecoveryDescriptorSyncOutcome.FAILED
+                    }
+
+                    override fun close() {
+                        syncEvents.add("targetClose")
+                        throw IOException("raw-target-$key")
+                    }
+                }
+            }
+        )
+        assertEquals(RecoveryExportResult.Failed(RecoveryKeyExportHelper.SAFE_SYNC_AND_BOTH_CLOSE_FAILURES), syncAllFailed)
+        assertFalse((syncAllFailed as RecoveryExportResult.Failed).safeMessage.contains("raw-"))
+        assertFalse(syncAllFailed.safeMessage.contains(key))
+        assertEquals(listOf("write", "flush", "sync", "streamClose", "targetClose"), syncEvents)
+        assertZeroized(syncPayload, "sync + both close failures")
+
+        // 3. Sync succeeded + both stream close and descriptor close fail -> NEVER SavedDurable
+        val bothClosePayload = newTestPayload(key)
+        val bothCloseEvents = mutableListOf<String>()
+        val bothCloseResult = RecoveryKeyExportHelper.exportWithPayloadBytes(
+            payloadBytes = bothClosePayload,
+            preflightInspector = { DestinationPreflightState.EMPTY },
+            targetProvider = {
+                object : RecoveryExportTarget {
+                    override fun openOutputStream(): OutputStream = object : OutputStream() {
+                        override fun write(b: Int) = Unit
+                        override fun close() {
+                            bothCloseEvents.add("streamClose")
+                            throw IOException("raw-stream")
+                        }
+                    }
+
+                    override fun syncDescriptor(): RecoveryDescriptorSyncOutcome {
+                        bothCloseEvents.add("sync")
+                        return RecoveryDescriptorSyncOutcome.SYNCED
+                    }
+
+                    override fun close() {
+                        bothCloseEvents.add("targetClose")
+                        throw IOException("raw-target")
+                    }
+                }
+            }
+        )
+        assertEquals(RecoveryExportResult.Failed(RecoveryKeyExportHelper.SAFE_BOTH_CLOSE_FAILURES), bothCloseResult)
+        assertEquals(listOf("sync", "streamClose", "targetClose"), bothCloseEvents)
+        assertZeroized(bothClosePayload, "synced + both close failures")
+
+        // 4. Sync unsupported + descriptor close failure -> NEVER SavedSyncUnsupported
+        val unsupportedClosePayload = newTestPayload(key)
+        val unsupportedCloseEvents = mutableListOf<String>()
+        val unsupportedCloseResult = RecoveryKeyExportHelper.exportWithPayloadBytes(
+            payloadBytes = unsupportedClosePayload,
+            preflightInspector = { DestinationPreflightState.EMPTY },
+            targetProvider = {
+                object : RecoveryExportTarget {
+                    override fun openOutputStream(): OutputStream = object : OutputStream() {
+                        override fun write(b: Int) = Unit
+                        override fun close() {
+                            unsupportedCloseEvents.add("streamClose")
+                        }
+                    }
+
+                    override fun syncDescriptor(): RecoveryDescriptorSyncOutcome {
+                        unsupportedCloseEvents.add("sync")
+                        return RecoveryDescriptorSyncOutcome.UNSUPPORTED
+                    }
+
+                    override fun close() {
+                        unsupportedCloseEvents.add("targetClose")
+                        throw IOException("raw-target")
+                    }
+                }
+            }
+        )
+        assertEquals(RecoveryExportResult.Failed(RecoveryKeyExportHelper.SAFE_DESCRIPTOR_CLOSE_FAILURE), unsupportedCloseResult)
+        assertEquals(listOf("sync", "streamClose", "targetClose"), unsupportedCloseEvents)
+        assertZeroized(unsupportedClosePayload, "unsupported sync + descriptor close failure")
+    }
+
+    @Test
+    fun recoveryKeyExport_nullStreamAndMixedFailureStillPropagateCancellationAfterCleanup() {
+        // 1. Null output stream + CancellationException during target.close()
+        val nullStreamPayload = newTestPayload()
+        val nullStreamEvents = mutableListOf<String>()
+        try {
+            RecoveryKeyExportHelper.exportWithPayloadBytes(
+                payloadBytes = nullStreamPayload,
+                preflightInspector = { DestinationPreflightState.EMPTY },
+                targetProvider = {
+                    object : RecoveryExportTarget {
+                        override fun openOutputStream(): OutputStream? {
+                            nullStreamEvents.add("openStreamNull")
+                            return null
+                        }
+
+                        override fun syncDescriptor(): RecoveryDescriptorSyncOutcome {
+                            nullStreamEvents.add("sync")
+                            return RecoveryDescriptorSyncOutcome.SYNCED
+                        }
+
+                        override fun close() {
+                            nullStreamEvents.add("targetClose")
+                            throw CancellationException("target close cancelled after null stream")
+                        }
+                    }
+                }
+            )
+            fail("Expected CancellationException from target.close() after null stream")
+        } catch (ce: CancellationException) {
+            assertEquals("target close cancelled after null stream", ce.message)
+            assertEquals(listOf("openStreamNull", "targetClose"), nullStreamEvents)
+            assertZeroized(nullStreamPayload, "null stream + target close cancellation")
+        }
+
+        // 2. Write IOException + streamClose CancellationException + targetClose IOException
+        val mixedPayload = newTestPayload()
+        val mixedEvents = mutableListOf<String>()
+        try {
+            RecoveryKeyExportHelper.exportWithPayloadBytes(
+                payloadBytes = mixedPayload,
+                preflightInspector = { DestinationPreflightState.EMPTY },
+                targetProvider = {
+                    object : RecoveryExportTarget {
+                        override fun openOutputStream(): OutputStream = object : OutputStream() {
+                            override fun write(b: Int) = Unit
+                            override fun write(b: ByteArray, off: Int, len: Int) {
+                                mixedEvents.add("write")
+                                throw IOException("write boom")
+                            }
+
+                            override fun close() {
+                                mixedEvents.add("streamClose")
+                                throw CancellationException("stream close cancelled")
+                            }
+                        }
+
+                        override fun syncDescriptor(): RecoveryDescriptorSyncOutcome {
+                            mixedEvents.add("sync")
+                            return RecoveryDescriptorSyncOutcome.SYNCED
+                        }
+
+                        override fun close() {
+                            mixedEvents.add("targetClose")
+                            throw IOException("target close boom")
+                        }
+                    }
+                }
+            )
+            fail("Expected CancellationException to propagate despite prior write/target errors")
+        } catch (ce: CancellationException) {
+            assertEquals("stream close cancelled", ce.message)
+            assertEquals(listOf("write", "streamClose", "targetClose"), mixedEvents)
+            val suppressedMessages = ce.suppressed.map { it.message }
+            assertTrue("Expected write error in suppressed", "write boom" in suppressedMessages)
+            assertTrue("Expected target close error in suppressed", "target close boom" in suppressedMessages)
+            assertZeroized(mixedPayload, "mixed write + cancel + target close")
+        }
     }
 
     @Test
