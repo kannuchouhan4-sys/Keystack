@@ -460,15 +460,86 @@ internal object RecoveryKeyExportHelper {
         return StreamOnlyTarget(stream)
     }
 
-    private class ParcelFdTarget(
+    /**
+     * Minimal abstraction over Android's [ParcelFileDescriptor] so closure-state transitions can
+     * be verified deterministically in JVM unit tests without mocking final framework classes.
+     */
+    internal interface ParcelFdHandle {
+        fun openAutoCloseOutputStream(): OutputStream
+        fun syncDescriptor(): RecoveryDescriptorSyncOutcome
+
+        /**
+         * Returns `true` only when the underlying descriptor is independently confirmed closed
+         * (for example, [FileDescriptor.valid] returns `false`), `false` if it still appears open,
+         * or `null` if the platform/provider cannot reliably report closure state.
+         */
+        fun isDescriptorConfirmedClosed(): Boolean?
+
+        fun closeDescriptor()
+    }
+
+    private class RealParcelFdHandle(
         private val pfd: ParcelFileDescriptor
+    ) : ParcelFdHandle {
+        override fun openAutoCloseOutputStream(): OutputStream =
+            ParcelFileDescriptor.AutoCloseOutputStream(pfd)
+
+        override fun syncDescriptor(): RecoveryDescriptorSyncOutcome {
+            val fd: FileDescriptor = pfd.fileDescriptor
+            if (!fd.valid()) return RecoveryDescriptorSyncOutcome.UNSUPPORTED
+            fd.sync()
+            return RecoveryDescriptorSyncOutcome.SYNCED
+        }
+
+        override fun isDescriptorConfirmedClosed(): Boolean? = try {
+            !pfd.fileDescriptor.valid()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            null
+        }
+
+        override fun closeDescriptor() {
+            pfd.close()
+        }
+    }
+
+    /**
+     * [RecoveryExportTarget] backed by a [ParcelFileDescriptor] / `AutoCloseOutputStream`.
+     *
+     * Ownership & closure strategy:
+     * - Tracks five distinct lifecycle states rather than a single `streamClosed` boolean:
+     *   [streamCloseAttempted], [streamCloseSucceeded], [descriptorClosureConfirmed],
+     *   [independentDescriptorCloseAttempted], and [descriptorCloseFailed].
+     * - After `AutoCloseOutputStream.close()` runs (whether it succeeds or throws), this target
+     *   queries [ParcelFdHandle.isDescriptorConfirmedClosed]. It skips calling `pfd.close()` ONLY
+     *   when descriptor closure is independently confirmed (`true`).
+     * - If stream close failed, or if closure state is `false` (still open) or `null` (cannot be
+     *   reliably determined), [close] conservatively attempts an independent `pfd.close()` and
+     *   never swallows any thrown failure.
+     * - Limitation: on Android providers where `AutoCloseOutputStream.close()` throws without
+     *   exposing reliable fd validity status, `isDescriptorConfirmedClosed()` returns `null` and
+     *   a conservative independent `pfd.close()` is attempted; any resulting exception is
+     *   propagated and combined cleanly with the stream-close failure.
+     */
+    internal class ParcelFdTarget internal constructor(
+        private val handle: ParcelFdHandle
     ) : RecoveryExportTarget {
-        private var autoCloseStreamCreated = false
-        private var streamClosed = false
+        constructor(pfd: ParcelFileDescriptor) : this(RealParcelFdHandle(pfd))
+
+        var streamCloseAttempted: Boolean = false
+            private set
+        var streamCloseSucceeded: Boolean = false
+            private set
+        var descriptorClosureConfirmed: Boolean = false
+            private set
+        var independentDescriptorCloseAttempted: Boolean = false
+            private set
+        var descriptorCloseFailed: Boolean = false
+            private set
 
         override fun openOutputStream(): OutputStream {
-            autoCloseStreamCreated = true
-            val delegate = ParcelFileDescriptor.AutoCloseOutputStream(pfd)
+            val delegate = handle.openAutoCloseOutputStream()
             return object : OutputStream() {
                 override fun write(b: Int) {
                     delegate.write(b)
@@ -483,27 +554,42 @@ internal object RecoveryKeyExportHelper {
                 }
 
                 override fun close() {
+                    streamCloseAttempted = true
                     try {
                         delegate.close()
+                        streamCloseSucceeded = true
                     } finally {
-                        streamClosed = true
+                        // Never infer confirmed descriptor closure solely from calling close()
+                        // or catching an exception. Confirm independently via the handle.
+                        descriptorClosureConfirmed = (handle.isDescriptorConfirmedClosed() == true)
                     }
                 }
             }
         }
 
-        override fun syncDescriptor(): RecoveryDescriptorSyncOutcome {
-            val fd: FileDescriptor = pfd.fileDescriptor
-            if (!fd.valid()) return RecoveryDescriptorSyncOutcome.UNSUPPORTED
-            fd.sync()
-            return RecoveryDescriptorSyncOutcome.SYNCED
-        }
+        override fun syncDescriptor(): RecoveryDescriptorSyncOutcome = handle.syncDescriptor()
 
         override fun close() {
-            // AutoCloseOutputStream closes the underlying ParcelFileDescriptor inside stream.close(),
-            // avoiding double-close EBADF errors while still guaranteeing closure if stream was not opened.
-            if (!autoCloseStreamCreated || !streamClosed) {
-                pfd.close()
+            if (descriptorClosureConfirmed) {
+                return
+            }
+            if (independentDescriptorCloseAttempted && !descriptorCloseFailed) {
+                return
+            }
+            if (handle.isDescriptorConfirmedClosed() == true) {
+                descriptorClosureConfirmed = true
+                return
+            }
+            independentDescriptorCloseAttempted = true
+            try {
+                handle.closeDescriptor()
+                descriptorCloseFailed = false
+                if (handle.isDescriptorConfirmedClosed() == true) {
+                    descriptorClosureConfirmed = true
+                }
+            } catch (t: Throwable) {
+                descriptorCloseFailed = true
+                throw t
             }
         }
     }

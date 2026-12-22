@@ -1337,6 +1337,315 @@ class Milestone121ReliabilityTest {
         }
     }
 
+    // ---- 3b. ParcelFdTarget Closure Verification (M12.1.1.2) ----
+
+    private fun fakeParcelFdHandle(
+        events: MutableList<String>,
+        written: ByteArrayOutputStream = ByteArrayOutputStream(),
+        syncBehavior: () -> RecoveryDescriptorSyncOutcome = { RecoveryDescriptorSyncOutcome.SYNCED },
+        streamCloseBehavior: () -> Unit = {},
+        confirmedClosedProvider: () -> Boolean? = { true },
+        descriptorCloseBehavior: () -> Unit = {}
+    ): RecoveryKeyExportHelper.ParcelFdHandle = object : RecoveryKeyExportHelper.ParcelFdHandle {
+        override fun openAutoCloseOutputStream(): OutputStream {
+            events.add("openStream")
+            return object : OutputStream() {
+                override fun write(b: Int) {
+                    written.write(b)
+                }
+
+                override fun write(b: ByteArray, off: Int, len: Int) {
+                    events.add("write")
+                    written.write(b, off, len)
+                }
+
+                override fun flush() {
+                    events.add("flush")
+                }
+
+                override fun close() {
+                    events.add("streamClose")
+                    streamCloseBehavior()
+                }
+            }
+        }
+
+        override fun syncDescriptor(): RecoveryDescriptorSyncOutcome {
+            events.add("sync")
+            return syncBehavior()
+        }
+
+        override fun isDescriptorConfirmedClosed(): Boolean? {
+            val state = confirmedClosedProvider()
+            events.add("checkClosed:$state")
+            return state
+        }
+
+        override fun closeDescriptor() {
+            events.add("closeDescriptor")
+            descriptorCloseBehavior()
+        }
+    }
+
+    @Test
+    fun parcelFdTarget_successfulStreamCloseWithConfirmedDescriptorClosure_skipsDuplicateClose() {
+        val key = "ABCD-EFGH-IJKL-MNOP-QRST-UVWX-YZ12-3456"
+        val payload = newTestPayload(key)
+        val events = mutableListOf<String>()
+        val written = ByteArrayOutputStream()
+        var closedByStream = false
+        val target = RecoveryKeyExportHelper.ParcelFdTarget(
+            fakeParcelFdHandle(
+                events = events,
+                written = written,
+                streamCloseBehavior = { closedByStream = true },
+                confirmedClosedProvider = { closedByStream }
+            )
+        )
+
+        val result = RecoveryKeyExportHelper.exportWithPayloadBytes(
+            payloadBytes = payload,
+            preflightInspector = { DestinationPreflightState.EMPTY },
+            targetProvider = { target }
+        )
+
+        assertEquals(RecoveryExportResult.SavedDurable, result)
+        assertEquals(
+            listOf("openStream", "write", "flush", "sync", "streamClose", "checkClosed:true"),
+            events
+        )
+        assertTrue(written.toString("UTF-8").contains(key))
+        assertTrue(target.streamCloseAttempted)
+        assertTrue(target.streamCloseSucceeded)
+        assertTrue(target.descriptorClosureConfirmed)
+        assertFalse(target.independentDescriptorCloseAttempted)
+        assertFalse(target.descriptorCloseFailed)
+        assertZeroized(payload, "ParcelFdTarget normal SavedDurable")
+    }
+
+    @Test
+    fun parcelFdTarget_failedStreamCloseWithOpenDescriptor_attemptsIndependentDescriptorClose() {
+        val payload = newTestPayload()
+        val events = mutableListOf<String>()
+        var closedByDescriptor = false
+        val target = RecoveryKeyExportHelper.ParcelFdTarget(
+            fakeParcelFdHandle(
+                events = events,
+                streamCloseBehavior = { throw IOException("stream close boom") },
+                confirmedClosedProvider = { closedByDescriptor },
+                descriptorCloseBehavior = { closedByDescriptor = true }
+            )
+        )
+
+        val result = RecoveryKeyExportHelper.exportWithPayloadBytes(
+            payloadBytes = payload,
+            preflightInspector = { DestinationPreflightState.EMPTY },
+            targetProvider = { target }
+        )
+
+        assertEquals(RecoveryExportResult.Failed(RecoveryKeyExportHelper.SAFE_STREAM_CLOSE_FAILURE), result)
+        assertEquals(
+            listOf(
+                "openStream",
+                "write",
+                "flush",
+                "sync",
+                "streamClose",
+                "checkClosed:false",
+                "checkClosed:false",
+                "closeDescriptor",
+                "checkClosed:true"
+            ),
+            events
+        )
+        assertTrue(target.streamCloseAttempted)
+        assertFalse(target.streamCloseSucceeded)
+        assertTrue(target.independentDescriptorCloseAttempted)
+        assertFalse(target.descriptorCloseFailed)
+        assertTrue(target.descriptorClosureConfirmed)
+        assertZeroized(payload, "ParcelFdTarget failed stream close with independent close")
+    }
+
+    @Test
+    fun parcelFdTarget_failedStreamCloseWithUnknownClosureState_conservativelyAttemptsIndependentClose() {
+        val payload = newTestPayload()
+        val events = mutableListOf<String>()
+        val target = RecoveryKeyExportHelper.ParcelFdTarget(
+            fakeParcelFdHandle(
+                events = events,
+                streamCloseBehavior = { throw IOException("stream close failed") },
+                confirmedClosedProvider = { null }
+            )
+        )
+
+        val result = RecoveryKeyExportHelper.exportWithPayloadBytes(
+            payloadBytes = payload,
+            preflightInspector = { DestinationPreflightState.EMPTY },
+            targetProvider = { target }
+        )
+
+        assertEquals(RecoveryExportResult.Failed(RecoveryKeyExportHelper.SAFE_STREAM_CLOSE_FAILURE), result)
+        assertTrue(target.streamCloseAttempted)
+        assertFalse(target.streamCloseSucceeded)
+        assertTrue(target.independentDescriptorCloseAttempted)
+        assertFalse(target.descriptorCloseFailed)
+        assertFalse(target.descriptorClosureConfirmed)
+        assertTrue("Expected conservative closeDescriptor call", "closeDescriptor" in events)
+        assertZeroized(payload, "ParcelFdTarget unknown closure state after failed stream close")
+    }
+
+    @Test
+    fun parcelFdTarget_failedStreamCloseWithConfirmedDescriptorClosure_skipsRedundantCloseButStillFails() {
+        val payload = newTestPayload()
+        val events = mutableListOf<String>()
+        var descriptorClosed = false
+        val target = RecoveryKeyExportHelper.ParcelFdTarget(
+            fakeParcelFdHandle(
+                events = events,
+                streamCloseBehavior = {
+                    descriptorClosed = true
+                    throw IOException("stream flush during close failed")
+                },
+                confirmedClosedProvider = { descriptorClosed }
+            )
+        )
+
+        val result = RecoveryKeyExportHelper.exportWithPayloadBytes(
+            payloadBytes = payload,
+            preflightInspector = { DestinationPreflightState.EMPTY },
+            targetProvider = { target }
+        )
+
+        assertEquals(RecoveryExportResult.Failed(RecoveryKeyExportHelper.SAFE_STREAM_CLOSE_FAILURE), result)
+        assertFalse("Should not double-close already-confirmed closed descriptor", "closeDescriptor" in events)
+        assertTrue(target.streamCloseAttempted)
+        assertFalse(target.streamCloseSucceeded)
+        assertTrue(target.descriptorClosureConfirmed)
+        assertFalse(target.independentDescriptorCloseAttempted)
+        assertFalse(target.descriptorCloseFailed)
+        assertZeroized(payload, "ParcelFdTarget failed stream close with confirmed closed fd")
+    }
+
+    @Test
+    fun parcelFdTarget_descriptorCloseFailureAfterUnconfirmedStreamClose_isReportedAndNeverSavedDurable() {
+        val payload = newTestPayload()
+        val events = mutableListOf<String>()
+        val target = RecoveryKeyExportHelper.ParcelFdTarget(
+            fakeParcelFdHandle(
+                events = events,
+                confirmedClosedProvider = { false },
+                descriptorCloseBehavior = { throw IOException("fd close failure") }
+            )
+        )
+
+        val result = RecoveryKeyExportHelper.exportWithPayloadBytes(
+            payloadBytes = payload,
+            preflightInspector = { DestinationPreflightState.EMPTY },
+            targetProvider = { target }
+        )
+
+        assertEquals(RecoveryExportResult.Failed(RecoveryKeyExportHelper.SAFE_DESCRIPTOR_CLOSE_FAILURE), result)
+        assertTrue(target.streamCloseAttempted)
+        assertTrue(target.streamCloseSucceeded)
+        assertFalse(target.descriptorClosureConfirmed)
+        assertTrue(target.independentDescriptorCloseAttempted)
+        assertTrue(target.descriptorCloseFailed)
+        assertTrue(events.indexOf("streamClose") < events.indexOf("closeDescriptor"))
+        assertZeroized(payload, "ParcelFdTarget descriptor close failure")
+    }
+
+    @Test
+    fun parcelFdTarget_bothStreamAndDescriptorCloseFailuresArePreservedAndPayloadZeroized() {
+        val payload = newTestPayload()
+        val events = mutableListOf<String>()
+        val target = RecoveryKeyExportHelper.ParcelFdTarget(
+            fakeParcelFdHandle(
+                events = events,
+                streamCloseBehavior = { throw IOException("stream close failed") },
+                confirmedClosedProvider = { false },
+                descriptorCloseBehavior = { throw IOException("descriptor close failed") }
+            )
+        )
+
+        val result = RecoveryKeyExportHelper.exportWithPayloadBytes(
+            payloadBytes = payload,
+            preflightInspector = { DestinationPreflightState.EMPTY },
+            targetProvider = { target }
+        )
+
+        assertEquals(RecoveryExportResult.Failed(RecoveryKeyExportHelper.SAFE_BOTH_CLOSE_FAILURES), result)
+        assertTrue(target.streamCloseAttempted)
+        assertFalse(target.streamCloseSucceeded)
+        assertFalse(target.descriptorClosureConfirmed)
+        assertTrue(target.independentDescriptorCloseAttempted)
+        assertTrue(target.descriptorCloseFailed)
+        assertTrue(events.indexOf("sync") < events.indexOf("streamClose"))
+        assertTrue(events.indexOf("streamClose") < events.indexOf("closeDescriptor"))
+        assertZeroized(payload, "ParcelFdTarget both stream and descriptor close failures")
+    }
+
+    @Test
+    fun parcelFdTarget_cancellationDuringStreamCloseStillAttemptsDescriptorCleanupAndPreservesSuppressed() {
+        val payload = newTestPayload()
+        val events = mutableListOf<String>()
+        val target = RecoveryKeyExportHelper.ParcelFdTarget(
+            fakeParcelFdHandle(
+                events = events,
+                streamCloseBehavior = { throw CancellationException("stream close cancelled") },
+                confirmedClosedProvider = { false },
+                descriptorCloseBehavior = { throw IOException("descriptor close failed on cancel") }
+            )
+        )
+
+        try {
+            RecoveryKeyExportHelper.exportWithPayloadBytes(
+                payloadBytes = payload,
+                preflightInspector = { DestinationPreflightState.EMPTY },
+                targetProvider = { target }
+            )
+            fail("Expected CancellationException to propagate")
+        } catch (ce: CancellationException) {
+            assertEquals("stream close cancelled", ce.message)
+            assertTrue(target.streamCloseAttempted)
+            assertFalse(target.streamCloseSucceeded)
+            assertTrue(target.independentDescriptorCloseAttempted)
+            assertTrue(target.descriptorCloseFailed)
+            assertFalse(target.descriptorClosureConfirmed)
+            assertTrue(events.indexOf("sync") < events.indexOf("streamClose"))
+            assertTrue(events.indexOf("streamClose") < events.indexOf("closeDescriptor"))
+            assertEquals(listOf("descriptor close failed on cancel"), ce.suppressed.map { it.message })
+            assertZeroized(payload, "ParcelFdTarget cancellation during stream close")
+        }
+    }
+
+    @Test
+    fun parcelFdTarget_unsupportedSyncWithCleanClosureReturnsSavedSyncUnsupported() {
+        val payload = newTestPayload()
+        val events = mutableListOf<String>()
+        var closedByStream = false
+        val target = RecoveryKeyExportHelper.ParcelFdTarget(
+            fakeParcelFdHandle(
+                events = events,
+                syncBehavior = { RecoveryDescriptorSyncOutcome.UNSUPPORTED },
+                streamCloseBehavior = { closedByStream = true },
+                confirmedClosedProvider = { closedByStream }
+            )
+        )
+
+        val result = RecoveryKeyExportHelper.exportWithPayloadBytes(
+            payloadBytes = payload,
+            preflightInspector = { DestinationPreflightState.EMPTY },
+            targetProvider = { target }
+        )
+
+        assertEquals(RecoveryExportResult.SavedSyncUnsupported, result)
+        assertTrue(events.indexOf("sync") < events.indexOf("streamClose"))
+        assertTrue(target.streamCloseSucceeded)
+        assertTrue(target.descriptorClosureConfirmed)
+        assertFalse(target.independentDescriptorCloseAttempted)
+        assertZeroized(payload, "ParcelFdTarget unsupported sync clean close")
+    }
+
     // ---- 4. Document Fallback-Copy Durability ----
 
     @Test
