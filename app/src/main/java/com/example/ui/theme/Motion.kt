@@ -64,30 +64,6 @@ object VaultMotion {
         AppRoutes.PROFILE to 2
     )
 
-    private val authRoutes: Set<String> = setOf(
-        AppRoutes.WELCOME,
-        AppRoutes.REGISTER_EMAIL,
-        AppRoutes.LOGIN_EMAIL,
-        AppRoutes.OTP_VERIFICATION,
-        AppRoutes.PROFILE_UNLOCK,
-        AppRoutes.SECURITY_MIGRATION,
-        AppRoutes.RECOVERY
-    )
-
-    private val modalRoutes: Set<String> = setOf(
-        AppRoutes.ADD_DOCUMENT,
-        AppRoutes.ADD_CREDENTIAL,
-        AppRoutes.EDIT_CREDENTIAL,
-        AppRoutes.EMAIL_CHANGE,
-        AppRoutes.EMAIL_CHANGE_OTP,
-        AppRoutes.BACKUP_RECOVERY,
-        AppRoutes.BACKUP_RESTORE_NEW_DEVICE
-    )
-
-    private val profileSwitchRoutes: Set<String> = setOf(
-        AppRoutes.PROFILE_SELECTION
-    )
-
     enum class TransitionFamily {
         SPLASH,
         TAB,
@@ -99,26 +75,212 @@ object VaultMotion {
     }
 
     /**
-     * Classifies a navigation route into its motion family for consistent transitions
-     * across the entire app.
+     * Explicit, exhaustive motion-family classification for every declared route in [AppRoutes].
+     * Adding a new route without declaring its family causes [Milestone16FinalAuditTest] to fail.
      */
-    fun classifyRoute(route: String?): TransitionFamily = when {
-        route == AppRoutes.SPLASH -> TransitionFamily.SPLASH
-        route == AppRoutes.DOCUMENT_VIEWER -> TransitionFamily.VIEWER
-        route in primaryTabIndices -> TransitionFamily.TAB
-        route in modalRoutes -> TransitionFamily.MODAL
-        route in profileSwitchRoutes -> TransitionFamily.PROFILE_SWITCH
-        route in authRoutes -> TransitionFamily.AUTH
-        else -> TransitionFamily.DRILL_DOWN
+    val routeFamilies: Map<String, TransitionFamily> = mapOf(
+        AppRoutes.SPLASH to TransitionFamily.SPLASH,
+        AppRoutes.WELCOME to TransitionFamily.AUTH,
+        AppRoutes.CREATE_PROFILE to TransitionFamily.DRILL_DOWN,
+        AppRoutes.SECURITY_SETUP to TransitionFamily.DRILL_DOWN,
+        AppRoutes.SECURITY_CONFIRMATION to TransitionFamily.DRILL_DOWN,
+        AppRoutes.RECOVERY_INTRO to TransitionFamily.DRILL_DOWN,
+        AppRoutes.RECOVERY_KEY_SETUP to TransitionFamily.DRILL_DOWN,
+        AppRoutes.RECOVERY_KEY_ROTATION to TransitionFamily.DRILL_DOWN,
+        AppRoutes.REGISTRATION_SUCCESS to TransitionFamily.DRILL_DOWN,
+        AppRoutes.FIRST_DOCUMENT_INTRO to TransitionFamily.DRILL_DOWN,
+        AppRoutes.REGISTER_EMAIL to TransitionFamily.AUTH,
+        AppRoutes.LOGIN_EMAIL to TransitionFamily.AUTH,
+        AppRoutes.OTP_VERIFICATION to TransitionFamily.AUTH,
+        AppRoutes.PROFILE_SELECTION to TransitionFamily.PROFILE_SWITCH,
+        AppRoutes.PROFILE_UNLOCK to TransitionFamily.AUTH,
+        AppRoutes.SECURITY_MIGRATION to TransitionFamily.AUTH,
+        AppRoutes.RECOVERY to TransitionFamily.AUTH,
+        AppRoutes.DASHBOARD to TransitionFamily.TAB,
+        AppRoutes.DOCUMENTS to TransitionFamily.DRILL_DOWN,
+        AppRoutes.ADD_DOCUMENT to TransitionFamily.MODAL,
+        AppRoutes.DOCUMENT_DETAILS to TransitionFamily.DRILL_DOWN,
+        AppRoutes.DOCUMENT_VIEWER to TransitionFamily.VIEWER,
+        AppRoutes.CREDENTIALS to TransitionFamily.TAB,
+        AppRoutes.ADD_CREDENTIAL to TransitionFamily.MODAL,
+        AppRoutes.CREDENTIAL_DETAILS to TransitionFamily.DRILL_DOWN,
+        AppRoutes.EDIT_CREDENTIAL to TransitionFamily.MODAL,
+        AppRoutes.PROFILE to TransitionFamily.TAB,
+        AppRoutes.PROFILE_MANAGEMENT to TransitionFamily.DRILL_DOWN,
+        AppRoutes.ACCOUNT_SETTINGS to TransitionFamily.DRILL_DOWN,
+        AppRoutes.EMAIL_CHANGE to TransitionFamily.MODAL,
+        AppRoutes.EMAIL_CHANGE_OTP to TransitionFamily.MODAL,
+        AppRoutes.BACKUP_RECOVERY to TransitionFamily.MODAL,
+        AppRoutes.BACKUP_RESTORE_NEW_DEVICE to TransitionFamily.MODAL
+    )
+
+    private val argumentPrefixes: List<Pair<String, String>> = listOf(
+        "document_details/" to AppRoutes.DOCUMENT_DETAILS,
+        "document_viewer/" to AppRoutes.DOCUMENT_VIEWER,
+        "credential_details/" to AppRoutes.CREDENTIAL_DETAILS,
+        "edit_credential/" to AppRoutes.EDIT_CREDENTIAL
+    )
+
+    /**
+     * Maps either a Navigation Compose route pattern (e.g. `document_viewer/{docId}`) or a
+     * resolved runtime route with arguments (e.g. `document_viewer/doc-123`) back to its
+     * canonical pattern in [AppRoutes].
+     */
+    fun normalizeRoutePattern(route: String?): String? {
+        if (route.isNullOrBlank()) return null
+        if (route in routeFamilies) return route
+        val base = route.substringBefore('?')
+        if (base in routeFamilies) return base
+        return argumentPrefixes.firstOrNull { (prefix, _) ->
+            base.startsWith(prefix) && base.length > prefix.length
+        }?.second
     }
+
+    /**
+     * Classifies a navigation route (pattern or resolved argument route) into its motion family.
+     * Unrecognized or null routes safely default to [TransitionFamily.DRILL_DOWN] only after
+     * checking [routeFamilies].
+     */
+    fun classifyRoute(route: String?): TransitionFamily {
+        val canonical = normalizeRoutePattern(route) ?: return TransitionFamily.DRILL_DOWN
+        return routeFamilies[canonical] ?: TransitionFamily.DRILL_DOWN
+    }
+
+    /**
+     * Returns true only if [route] (pattern or resolved argument route) explicitly maps to a
+     * declared entry in [routeFamilies].
+     */
+    fun isExplicitlyClassified(route: String?): Boolean {
+        val canonical = normalizeRoutePattern(route) ?: return false
+        return canonical in routeFamilies
+    }
+
+    enum class NavigationTransitionKind {
+        NONE,
+        WELCOME_ENTER,
+        SPLASH_EXIT,
+        TAB,
+        VIEWER_ENTER,
+        VIEWER_EXIT,
+        VIEWER_POP_ENTER,
+        VIEWER_POP_EXIT,
+        MODAL_ENTER,
+        MODAL_EXIT,
+        MODAL_POP_ENTER,
+        MODAL_POP_EXIT,
+        PROFILE_SWITCH_ENTER,
+        PROFILE_SWITCH_EXIT,
+        AUTH_ENTER,
+        AUTH_EXIT,
+        AUTH_POP_ENTER,
+        AUTH_POP_EXIT,
+        FORWARD_ENTER,
+        FORWARD_EXIT,
+        POP_ENTER,
+        POP_EXIT
+    }
+
+    fun resolveEnterKind(from: String?, to: String?, reducedMotion: Boolean): NavigationTransitionKind = when {
+        reducedMotion -> NavigationTransitionKind.NONE
+        normalizeRoutePattern(from) == AppRoutes.SPLASH && normalizeRoutePattern(to) == AppRoutes.WELCOME ->
+            NavigationTransitionKind.WELCOME_ENTER
+        normalizeRoutePattern(from) == AppRoutes.SPLASH -> NavigationTransitionKind.AUTH_ENTER
+        isPrimaryTab(from) && isPrimaryTab(to) -> NavigationTransitionKind.TAB
+        classifyRoute(to) == TransitionFamily.VIEWER -> NavigationTransitionKind.VIEWER_ENTER
+        classifyRoute(to) == TransitionFamily.MODAL -> NavigationTransitionKind.MODAL_ENTER
+        classifyRoute(to) == TransitionFamily.PROFILE_SWITCH -> NavigationTransitionKind.PROFILE_SWITCH_ENTER
+        classifyRoute(from) == TransitionFamily.PROFILE_SWITCH &&
+            normalizeRoutePattern(to) == AppRoutes.PROFILE_UNLOCK -> NavigationTransitionKind.PROFILE_SWITCH_ENTER
+        classifyRoute(to) == TransitionFamily.AUTH -> NavigationTransitionKind.AUTH_ENTER
+        else -> NavigationTransitionKind.FORWARD_ENTER
+    }
+
+    fun resolveExitKind(from: String?, to: String?, reducedMotion: Boolean): NavigationTransitionKind = when {
+        reducedMotion -> NavigationTransitionKind.NONE
+        normalizeRoutePattern(from) == AppRoutes.SPLASH -> NavigationTransitionKind.SPLASH_EXIT
+        isPrimaryTab(from) && isPrimaryTab(to) -> NavigationTransitionKind.TAB
+        classifyRoute(to) == TransitionFamily.VIEWER -> NavigationTransitionKind.VIEWER_EXIT
+        classifyRoute(to) == TransitionFamily.MODAL -> NavigationTransitionKind.MODAL_EXIT
+        classifyRoute(from) == TransitionFamily.PROFILE_SWITCH ||
+            classifyRoute(to) == TransitionFamily.PROFILE_SWITCH -> NavigationTransitionKind.PROFILE_SWITCH_EXIT
+        classifyRoute(to) == TransitionFamily.AUTH -> NavigationTransitionKind.AUTH_EXIT
+        else -> NavigationTransitionKind.FORWARD_EXIT
+    }
+
+    fun resolvePopEnterKind(from: String?, to: String?, reducedMotion: Boolean): NavigationTransitionKind = when {
+        reducedMotion -> NavigationTransitionKind.NONE
+        isPrimaryTab(from) && isPrimaryTab(to) -> NavigationTransitionKind.TAB
+        classifyRoute(from) == TransitionFamily.VIEWER -> NavigationTransitionKind.VIEWER_POP_ENTER
+        classifyRoute(from) == TransitionFamily.MODAL -> NavigationTransitionKind.MODAL_POP_ENTER
+        classifyRoute(from) == TransitionFamily.PROFILE_SWITCH ||
+            classifyRoute(to) == TransitionFamily.PROFILE_SWITCH -> NavigationTransitionKind.PROFILE_SWITCH_ENTER
+        classifyRoute(from) == TransitionFamily.AUTH -> NavigationTransitionKind.AUTH_POP_ENTER
+        else -> NavigationTransitionKind.POP_ENTER
+    }
+
+    fun resolvePopExitKind(from: String?, to: String?, reducedMotion: Boolean): NavigationTransitionKind = when {
+        reducedMotion -> NavigationTransitionKind.NONE
+        isPrimaryTab(from) && isPrimaryTab(to) -> NavigationTransitionKind.TAB
+        classifyRoute(from) == TransitionFamily.VIEWER -> NavigationTransitionKind.VIEWER_POP_EXIT
+        classifyRoute(from) == TransitionFamily.MODAL -> NavigationTransitionKind.MODAL_POP_EXIT
+        classifyRoute(from) == TransitionFamily.PROFILE_SWITCH -> NavigationTransitionKind.PROFILE_SWITCH_EXIT
+        classifyRoute(from) == TransitionFamily.AUTH -> NavigationTransitionKind.AUTH_POP_EXIT
+        else -> NavigationTransitionKind.POP_EXIT
+    }
+
+    fun resolveEnterTransition(from: String?, to: String?, reducedMotion: Boolean): EnterTransition =
+        when (resolveEnterKind(from, to, reducedMotion)) {
+            NavigationTransitionKind.NONE -> EnterTransition.None
+            NavigationTransitionKind.WELCOME_ENTER -> welcomeEnter(false)
+            NavigationTransitionKind.TAB -> tabEnter(from, to, false)
+            NavigationTransitionKind.VIEWER_ENTER -> viewerEnter(false)
+            NavigationTransitionKind.MODAL_ENTER -> modalEnter(false)
+            NavigationTransitionKind.PROFILE_SWITCH_ENTER -> profileSwitchEnter(false)
+            NavigationTransitionKind.AUTH_ENTER -> authEnter(false)
+            else -> forwardEnter(false)
+        }
+
+    fun resolveExitTransition(from: String?, to: String?, reducedMotion: Boolean): ExitTransition =
+        when (resolveExitKind(from, to, reducedMotion)) {
+            NavigationTransitionKind.NONE -> ExitTransition.None
+            NavigationTransitionKind.SPLASH_EXIT -> splashExit(false)
+            NavigationTransitionKind.TAB -> tabExit(from, to, false)
+            NavigationTransitionKind.VIEWER_EXIT -> viewerExit(false)
+            NavigationTransitionKind.MODAL_EXIT -> modalExit(false)
+            NavigationTransitionKind.PROFILE_SWITCH_EXIT -> profileSwitchExit(false)
+            NavigationTransitionKind.AUTH_EXIT -> authExit(false)
+            else -> forwardExit(false)
+        }
+
+    fun resolvePopEnterTransition(from: String?, to: String?, reducedMotion: Boolean): EnterTransition =
+        when (resolvePopEnterKind(from, to, reducedMotion)) {
+            NavigationTransitionKind.NONE -> EnterTransition.None
+            NavigationTransitionKind.TAB -> tabEnter(from, to, false)
+            NavigationTransitionKind.VIEWER_POP_ENTER -> viewerPopEnter(false)
+            NavigationTransitionKind.MODAL_POP_ENTER -> modalPopEnter(false)
+            NavigationTransitionKind.PROFILE_SWITCH_ENTER -> profileSwitchEnter(false)
+            NavigationTransitionKind.AUTH_POP_ENTER -> authPopEnter(false)
+            else -> popEnter(false)
+        }
+
+    fun resolvePopExitTransition(from: String?, to: String?, reducedMotion: Boolean): ExitTransition =
+        when (resolvePopExitKind(from, to, reducedMotion)) {
+            NavigationTransitionKind.NONE -> ExitTransition.None
+            NavigationTransitionKind.TAB -> tabExit(from, to, false)
+            NavigationTransitionKind.VIEWER_POP_EXIT -> viewerPopExit(false)
+            NavigationTransitionKind.MODAL_POP_EXIT -> modalPopExit(false)
+            NavigationTransitionKind.PROFILE_SWITCH_EXIT -> profileSwitchExit(false)
+            NavigationTransitionKind.AUTH_POP_EXIT -> authPopExit(false)
+            else -> popExit(false)
+        }
 
     /**
      * Returns +1 when moving right across bottom tabs, -1 when moving left,
      * and 0 when either endpoint is not a primary tab.
      */
     fun tabDirection(fromRoute: String?, toRoute: String?): Int {
-        val fromIdx = primaryTabIndices[fromRoute] ?: return 0
-        val toIdx = primaryTabIndices[toRoute] ?: return 0
+        val fromIdx = primaryTabIndices[normalizeRoutePattern(fromRoute)] ?: return 0
+        val toIdx = primaryTabIndices[normalizeRoutePattern(toRoute)] ?: return 0
         return when {
             toIdx > fromIdx -> 1
             toIdx < fromIdx -> -1
@@ -126,7 +288,10 @@ object VaultMotion {
         }
     }
 
-    fun isPrimaryTab(route: String?): Boolean = route != null && route in primaryTabIndices
+    fun isPrimaryTab(route: String?): Boolean {
+        val canonical = normalizeRoutePattern(route) ?: return false
+        return canonical in primaryTabIndices
+    }
 
     // ---- Drill-down (lists -> details -> sub-screens, registration steps) ----
 

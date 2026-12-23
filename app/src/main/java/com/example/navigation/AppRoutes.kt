@@ -46,6 +46,49 @@ object AppRoutes {
     const val BACKUP_RECOVERY = "backup_recovery"
     const val BACKUP_RESTORE_NEW_DEVICE = "backup_restore_new_device"
 
+    val allRoutes: List<String> = listOf(
+        SPLASH,
+        WELCOME,
+        CREATE_PROFILE,
+        SECURITY_SETUP,
+        SECURITY_CONFIRMATION,
+        RECOVERY_INTRO,
+        RECOVERY_KEY_SETUP,
+        RECOVERY_KEY_ROTATION,
+        REGISTRATION_SUCCESS,
+        FIRST_DOCUMENT_INTRO,
+        REGISTER_EMAIL,
+        LOGIN_EMAIL,
+        OTP_VERIFICATION,
+        PROFILE_SELECTION,
+        PROFILE_UNLOCK,
+        SECURITY_MIGRATION,
+        RECOVERY,
+        DASHBOARD,
+        DOCUMENTS,
+        ADD_DOCUMENT,
+        DOCUMENT_DETAILS,
+        DOCUMENT_VIEWER,
+        CREDENTIALS,
+        ADD_CREDENTIAL,
+        CREDENTIAL_DETAILS,
+        EDIT_CREDENTIAL,
+        PROFILE,
+        PROFILE_MANAGEMENT,
+        ACCOUNT_SETTINGS,
+        EMAIL_CHANGE,
+        EMAIL_CHANGE_OTP,
+        BACKUP_RECOVERY,
+        BACKUP_RESTORE_NEW_DEVICE
+    )
+
+    val parameterizedRoutes: List<String> = listOf(
+        DOCUMENT_DETAILS,
+        DOCUMENT_VIEWER,
+        CREDENTIAL_DETAILS,
+        EDIT_CREDENTIAL
+    )
+
     fun documentDetailsRoute(docId: String): String = "document_details/$docId"
     fun documentViewerRoute(docId: String): String = "document_viewer/$docId"
     fun credentialDetailsRoute(credId: String): String = "credential_details/$credId"

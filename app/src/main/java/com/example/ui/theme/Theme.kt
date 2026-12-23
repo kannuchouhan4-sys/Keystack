@@ -58,7 +58,7 @@ private val MidnightLuxeColorScheme = darkColorScheme(
 private val SoftLuxeColorScheme = lightColorScheme(
     primary = SoftLuxeColors.PrimaryAccent,
     onPrimary = SoftLuxeColors.OnAccent,
-    primaryContainer = Color(0x1A7165D9),
+    primaryContainer = Color(0x1A6356CC),
     onPrimaryContainer = SoftLuxeColors.TextPrimary,
     secondary = SoftLuxeColors.SecondaryAccent,
     onSecondary = SoftLuxeColors.OnAccent,
@@ -79,7 +79,7 @@ private val SoftLuxeColorScheme = lightColorScheme(
     outlineVariant = SoftLuxeColors.BorderSubtle,
     error = SoftLuxeColors.Error,
     onError = SoftLuxeColors.OnAccent,
-    errorContainer = Color(0x1FC75C70),
+    errorContainer = Color(0x1FAF3C53),
     onErrorContainer = SoftLuxeColors.TextPrimary
 )
 

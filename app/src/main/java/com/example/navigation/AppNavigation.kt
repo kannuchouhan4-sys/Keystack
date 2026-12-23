@@ -183,71 +183,16 @@ fun AppNavigation(
 
     // Unified route-aware motion choreography honoring system reduced motion.
     val resolveEnter: (String?, String?) -> EnterTransition = { from, to ->
-        when {
-            reducedMotion -> EnterTransition.None
-            from == AppRoutes.SPLASH && to == AppRoutes.WELCOME -> VaultMotion.welcomeEnter(false)
-            from == AppRoutes.SPLASH -> VaultMotion.authEnter(false)
-            VaultMotion.isPrimaryTab(from) && VaultMotion.isPrimaryTab(to) ->
-                VaultMotion.tabEnter(from, to, false)
-            to == AppRoutes.DOCUMENT_VIEWER -> VaultMotion.viewerEnter(false)
-            VaultMotion.classifyRoute(to) == VaultMotion.TransitionFamily.MODAL ->
-                VaultMotion.modalEnter(false)
-            VaultMotion.classifyRoute(to) == VaultMotion.TransitionFamily.PROFILE_SWITCH ->
-                VaultMotion.profileSwitchEnter(false)
-            VaultMotion.classifyRoute(from) == VaultMotion.TransitionFamily.PROFILE_SWITCH &&
-                to == AppRoutes.PROFILE_UNLOCK -> VaultMotion.profileSwitchEnter(false)
-            VaultMotion.classifyRoute(to) == VaultMotion.TransitionFamily.AUTH ->
-                VaultMotion.authEnter(false)
-            else -> VaultMotion.forwardEnter(false)
-        }
+        VaultMotion.resolveEnterTransition(from, to, reducedMotion)
     }
     val resolveExit: (String?, String?) -> ExitTransition = { from, to ->
-        when {
-            reducedMotion -> ExitTransition.None
-            from == AppRoutes.SPLASH -> VaultMotion.splashExit(false)
-            VaultMotion.isPrimaryTab(from) && VaultMotion.isPrimaryTab(to) ->
-                VaultMotion.tabExit(from, to, false)
-            to == AppRoutes.DOCUMENT_VIEWER -> VaultMotion.viewerExit(false)
-            VaultMotion.classifyRoute(to) == VaultMotion.TransitionFamily.MODAL ->
-                VaultMotion.modalExit(false)
-            VaultMotion.classifyRoute(from) == VaultMotion.TransitionFamily.PROFILE_SWITCH ||
-                VaultMotion.classifyRoute(to) == VaultMotion.TransitionFamily.PROFILE_SWITCH ->
-                VaultMotion.profileSwitchExit(false)
-            VaultMotion.classifyRoute(to) == VaultMotion.TransitionFamily.AUTH ->
-                VaultMotion.authExit(false)
-            else -> VaultMotion.forwardExit(false)
-        }
+        VaultMotion.resolveExitTransition(from, to, reducedMotion)
     }
     val resolvePopEnter: (String?, String?) -> EnterTransition = { from, to ->
-        when {
-            reducedMotion -> EnterTransition.None
-            VaultMotion.isPrimaryTab(from) && VaultMotion.isPrimaryTab(to) ->
-                VaultMotion.tabEnter(from, to, false)
-            from == AppRoutes.DOCUMENT_VIEWER -> VaultMotion.viewerPopEnter(false)
-            VaultMotion.classifyRoute(from) == VaultMotion.TransitionFamily.MODAL ->
-                VaultMotion.modalPopEnter(false)
-            VaultMotion.classifyRoute(from) == VaultMotion.TransitionFamily.PROFILE_SWITCH ||
-                VaultMotion.classifyRoute(to) == VaultMotion.TransitionFamily.PROFILE_SWITCH ->
-                VaultMotion.profileSwitchEnter(false)
-            VaultMotion.classifyRoute(from) == VaultMotion.TransitionFamily.AUTH ->
-                VaultMotion.authPopEnter(false)
-            else -> VaultMotion.popEnter(false)
-        }
+        VaultMotion.resolvePopEnterTransition(from, to, reducedMotion)
     }
     val resolvePopExit: (String?, String?) -> ExitTransition = { from, to ->
-        when {
-            reducedMotion -> ExitTransition.None
-            VaultMotion.isPrimaryTab(from) && VaultMotion.isPrimaryTab(to) ->
-                VaultMotion.tabExit(from, to, false)
-            from == AppRoutes.DOCUMENT_VIEWER -> VaultMotion.viewerPopExit(false)
-            VaultMotion.classifyRoute(from) == VaultMotion.TransitionFamily.MODAL ->
-                VaultMotion.modalPopExit(false)
-            VaultMotion.classifyRoute(from) == VaultMotion.TransitionFamily.PROFILE_SWITCH ->
-                VaultMotion.profileSwitchExit(false)
-            VaultMotion.classifyRoute(from) == VaultMotion.TransitionFamily.AUTH ->
-                VaultMotion.authPopExit(false)
-            else -> VaultMotion.popExit(false)
-        }
+        VaultMotion.resolvePopExitTransition(from, to, reducedMotion)
     }
 
     val navigateToDashboardRoot: () -> Unit = {

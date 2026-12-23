@@ -24,7 +24,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        openBackupRequested = savedInstanceState?.getBoolean(KEY_OPEN_BACKUP_REQUESTED, false) == true
+        restoreOpenBackupState(savedInstanceState)
         handleBackupNavigationIntent(intent)
         cleanupSecureViewerCache()
         enableEdgeToEdge()
@@ -43,7 +43,21 @@ class MainActivity : FragmentActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
+        persistOpenBackupState(outState)
+    }
+
+    internal fun restoreOpenBackupState(savedInstanceState: Bundle?) {
+        openBackupRequested = savedInstanceState?.getBoolean(KEY_OPEN_BACKUP_REQUESTED, false) == true
+    }
+
+    internal fun persistOpenBackupState(outState: Bundle) {
         outState.putBoolean(KEY_OPEN_BACKUP_REQUESTED, openBackupRequested)
+    }
+
+    internal fun isOpenBackupRequestedForTest(): Boolean = openBackupRequested
+
+    internal fun handleBackupNavigationIntentForTest(intent: Intent?) {
+        handleBackupNavigationIntent(intent)
     }
 
     override fun onNewIntent(intent: Intent) {

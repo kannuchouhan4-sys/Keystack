@@ -14,11 +14,11 @@ object MidnightLuxeColors {
     val SurfaceElevated = Color(0xFF1B2940)
     val PrimaryAccent = Color(0xFFA99BFF)
     val PrimaryAccentPressed = Color(0xFF9384F2)
-    val SecondaryAccent = Color(0xFF8799D8)
+    val SecondaryAccent = Color(0xFF8FA1DF)
     val OnAccent = Color(0xFF0B1020)
     val TextPrimary = Color(0xFFF4F5FC)
-    val TextSecondary = Color(0xFF929DB2)
-    val TextMuted = Color(0xFF8390A6)
+    val TextSecondary = Color(0xFFA3AEC2)
+    val TextMuted = Color(0xFF94A0B6)
     val Border = Color(0xFF29364B)
     val BorderSubtle = Color(0xFF1E2A3D)
     val Success = Color(0xFF70CDA5)
@@ -28,7 +28,7 @@ object MidnightLuxeColors {
     val GlassFillElevated = Color(0xCC1B2940)
     val GlassBorder = Color(0x38A99BFF)     // Delicate lavender sheen edge
     val GlowPrimary = Color(0x2EA99BFF)
-    val GlowSecondary = Color(0x228799D8)
+    val GlowSecondary = Color(0x228FA1DF)
     val ViewerBackdrop = Color(0xFF060A14)
 }
 
@@ -37,23 +37,23 @@ object SoftLuxeColors {
     val BackgroundSecondary = Color(0xFFFFFFFF)
     val Surface = Color(0xFFFFFFFF)
     val SurfaceElevated = Color(0xFFFFFFFF)
-    val PrimaryAccent = Color(0xFF7165D9)
-    val PrimaryAccentPressed = Color(0xFF5E52C4)
-    val SecondaryAccent = Color(0xFF697EA8)
+    val PrimaryAccent = Color(0xFF6356CC)
+    val PrimaryAccentPressed = Color(0xFF5144B8)
+    val SecondaryAccent = Color(0xFF4D6085)
     val OnAccent = Color(0xFFFFFFFF)
     val TextPrimary = Color(0xFF192235)
-    val TextSecondary = Color(0xFF657087)
-    val TextMuted = Color(0xFF687387)
+    val TextSecondary = Color(0xFF525D73)
+    val TextMuted = Color(0xFF5E697D)
     val Border = Color(0xFFE6E9F0)
     val BorderSubtle = Color(0xFFEEF1F6)
-    val Success = Color(0xFF309A70)
-    val Warning = Color(0xFFB7791F)
-    val Error = Color(0xFFC75C70)
+    val Success = Color(0xFF1E7653)
+    val Warning = Color(0xFF8F5A0B)
+    val Error = Color(0xFFAF3C53)
     val GlassFill = Color(0xCCFFFFFF)       // Crisp translucent pearl surface
     val GlassFillElevated = Color(0xE8FFFFFF)
-    val GlassBorder = Color(0x667165D9)     // Hairline indigo-lavender rim
-    val GlowPrimary = Color(0x1E7165D9)
-    val GlowSecondary = Color(0x18697EA8)
+    val GlassBorder = Color(0x666356CC)     // Hairline indigo-lavender rim
+    val GlowPrimary = Color(0x1E6356CC)
+    val GlowSecondary = Color(0x184D6085)
     val ViewerBackdrop = Color(0xFFEAEEF6)
 }
 
@@ -114,6 +114,6 @@ val LightVaultExtendedColors = VaultExtendedColors(
     glassBorder = SoftLuxeColors.GlassBorder,
     glowPrimary = SoftLuxeColors.GlowPrimary,
     glowSecondary = SoftLuxeColors.GlowSecondary,
-    accentSoftContainer = Color(0x147165D9),
+    accentSoftContainer = Color(0x146356CC),
     viewerBackdrop = SoftLuxeColors.ViewerBackdrop
 )
