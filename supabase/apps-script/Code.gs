@@ -594,6 +594,390 @@ function reconcileWebhookRecord(webhookId, resolution) {
   }
 }
 
+/**
+ * Safe, non-destructive diagnostic self-test for verifying core Google Apps Script V8 APIs,
+ * cryptographic helpers, allowlist validation, and temporary ScriptProperties/ScriptLock behavior
+ * inside the Apps Script Editor.
+ *
+ * SAFETY GUARANTEES:
+ * - Never calls MailApp.sendEmail() and never sends any email.
+ * - Never calls doPost() and never reads KEYSTACK_MAILER_HMAC_SECRET.
+ * - Never modifies, resets, or deletes any production Script Properties or rate-limit state.
+ * - Writes only uniquely prefixed temporary keys (`__keystack_selftest_<uuid>_*`) and removes
+ *   every recorded temporary key strictly inside `finally`.
+ * - Never logs or returns secrets, HMAC digests, email addresses, OTPs, nonces, or webhook IDs.
+ *
+ * @return {Object} Non-sensitive structured summary of check results.
+ */
+function runKeyStackRuntimeSelfTest() {
+  var checks = [];
+  var passed = 0;
+  var failed = 0;
+  var skipped = 0;
+  var tempPropertiesCleaned = true;
+
+  var skippedChecks = [
+    "MailApp.sendEmail (not invoked by design)",
+    "doPost end-to-end delivery (skipped to preserve production state)",
+    "production ScriptProperties and rate-limit state (not read or modified)",
+    "live 302 redirect via script.googleusercontent.com (requires external HTTP client)",
+  ];
+
+  function recordCheck(name, status, detail) {
+    var entry = { name: name, status: status };
+    if (detail) {
+      entry.detail = String(detail);
+    }
+    checks.push(entry);
+    if (status === "PASS") {
+      passed += 1;
+    } else if (status === "FAIL") {
+      failed += 1;
+    } else {
+      skipped += 1;
+    }
+  }
+
+  function runCheck(name, fn) {
+    try {
+      var detail = fn();
+      recordCheck(name, "PASS", detail || "");
+    } catch (err) {
+      var safeMsg = err && err.message ? String(err.message) : "unexpected_error";
+      // Guard against accidental leakage of long hex/value strings in error details.
+      if (safeMsg.length > 80) {
+        safeMsg = safeMsg.slice(0, 80);
+      }
+      recordCheck(name, "FAIL", safeMsg);
+    }
+  }
+
+  // Strictly synthetic test-only fixture constants (never real credentials, OTPs, or recipients).
+  var SYNTH_SECRET = "keystack-selftest-only-hmac-key-00000000";
+  var SYNTH_WEBHOOK_ID = "msg_selftest_0000000000000001";
+  var SYNTH_EMAIL = "selftest@example.invalid";
+  var SYNTH_OTP_SIGNUP = "000123";
+  var SYNTH_OTP_MAGIC = "042009";
+  var SYNTH_NONCE = "00000000000000000000000000000001";
+  var SYNTH_TIMESTAMP = "1735689600";
+  var SYNTH_EXPECTED_HMAC =
+    "bcfdc17d9d3dcc90054d8d2ecdebb073a7a6cca7d4ba84905d5dbe3a15e7fb69";
+  var SYNTH_EXPECTED_SHA32 = "a573dbf039e54fcda671120f855f4cde";
+  var SYNTH_ALT_HEX = "0000000000000000000000000000000000000000000000000000000000000000";
+  var NOW_SEC = currentEpochSeconds_();
+  var NOW_TS = String(NOW_SEC);
+
+  function makeSyntheticPayload(overrides) {
+    var obj = {
+      webhook_id: SYNTH_WEBHOOK_ID,
+      email: SYNTH_EMAIL,
+      otp: SYNTH_OTP_SIGNUP,
+      action: "signup",
+      timestamp: NOW_TS,
+      nonce: SYNTH_NONCE,
+      signature_version: KEYSTACK_SIGNATURE_VERSION_,
+      signature: SYNTH_ALT_HEX,
+    };
+    if (overrides && typeof overrides === "object") {
+      var oKeys = Object.keys(overrides);
+      for (var i = 0; i < oKeys.length; i++) {
+        obj[oKeys[i]] = overrides[oKeys[i]];
+      }
+    }
+    return obj;
+  }
+
+  runCheck("signed_byte_hex_conversion", function () {
+    var actual = bytesToLowerHex_([-128, -1, 0, 15, 16, 127]);
+    if (actual !== "80ff000f107f") {
+      throw new Error("signed_byte_mask_mismatch");
+    }
+    return "matched";
+  });
+
+  runCheck("utf8_byte_length", function () {
+    if (utf8ByteLength_("") !== 0) throw new Error("empty_string_length_mismatch");
+    if (utf8ByteLength_("abc") !== 3) throw new Error("ascii_length_mismatch");
+    if (utf8ByteLength_("a\u00e9\ud83d\udd10") !== 7) {
+      throw new Error("multibyte_utf8_length_mismatch");
+    }
+    return "ascii_and_multibyte_ok";
+  });
+
+  runCheck("sha256_digest_helper", function () {
+    var digest = sha256Hex32_("keystack-selftest-hash-input");
+    if (digest !== SYNTH_EXPECTED_SHA32) {
+      throw new Error("sha256_vector_mismatch");
+    }
+    return "vector_matched";
+  });
+
+  runCheck("hmac_sha256_v2_canonical", function () {
+    var canonical = buildCanonicalMessage_({
+      webhook_id: SYNTH_WEBHOOK_ID,
+      timestamp: SYNTH_TIMESTAMP,
+      nonce: SYNTH_NONCE,
+      action: "signup",
+      email: SYNTH_EMAIL,
+      otp: SYNTH_OTP_SIGNUP,
+    });
+    var mac = computeHmacSha256Hex_(SYNTH_SECRET, canonical);
+    if (!KEYSTACK_HEX_SIG_REGEX_.test(mac)) {
+      throw new Error("hmac_format_invalid");
+    }
+    if (!constantTimeEqualHex_(mac, SYNTH_EXPECTED_HMAC)) {
+      throw new Error("hmac_vector_mismatch");
+    }
+    return "vector_matched";
+  });
+
+  runCheck("constant_time_hex_equal", function () {
+    if (!constantTimeEqualHex_("abcdef01", "abcdef01")) {
+      throw new Error("equal_returned_false");
+    }
+    if (constantTimeEqualHex_("abcdef01", "abcdef02")) {
+      throw new Error("diff_returned_true");
+    }
+    if (constantTimeEqualHex_("abcdef01", "abcdef")) {
+      throw new Error("length_mismatch_returned_true");
+    }
+    if (constantTimeEqualHex_("", "")) {
+      throw new Error("empty_returned_true");
+    }
+    return "ok";
+  });
+
+  runCheck("payload_validation_allowlist", function () {
+    var okSignup = validatePayload_(makeSyntheticPayload(), NOW_SEC, 300);
+    if (!okSignup.ok || okSignup.value.otp !== SYNTH_OTP_SIGNUP) {
+      throw new Error("signup_leading_zero_failed");
+    }
+    var okMagic = validatePayload_(
+      makeSyntheticPayload({ action: "magiclink", otp: SYNTH_OTP_MAGIC }),
+      NOW_SEC,
+      300
+    );
+    if (!okMagic.ok || okMagic.value.otp !== SYNTH_OTP_MAGIC) {
+      throw new Error("magiclink_failed");
+    }
+    var badOtps = [123456, "12345", "1234567", "12ab56"];
+    for (var i = 0; i < badOtps.length; i++) {
+      var otpRes = validatePayload_(makeSyntheticPayload({ otp: badOtps[i] }), NOW_SEC, 300);
+      if (otpRes.ok || otpRes.error !== "invalid_otp") {
+        throw new Error("invalid_otp_not_rejected");
+      }
+    }
+    var badAction = validatePayload_(makeSyntheticPayload({ action: "email_change" }), NOW_SEC, 300);
+    if (badAction.ok || badAction.error !== "unsupported_action") {
+      throw new Error("email_change_not_rejected");
+    }
+    var extra = makeSyntheticPayload();
+    extra.confirmation_url = "https://example.invalid/link";
+    var extraRes = validatePayload_(extra, NOW_SEC, 300);
+    if (extraRes.ok || extraRes.error !== "unexpected_payload_fields") {
+      throw new Error("unexpected_field_not_rejected");
+    }
+    return "allowlist_enforced";
+  });
+
+  runCheck("inherited_property_rejection", function () {
+    var names = ["hasOwnProperty", "constructor", "__proto__", "toString"];
+    for (var i = 0; i < names.length; i++) {
+      var badName = names[i];
+      var badActionRes = validatePayload_(makeSyntheticPayload({ action: badName }), NOW_SEC, 300);
+      if (badActionRes.ok || badActionRes.error !== "unsupported_action") {
+        throw new Error("inherited_action_not_rejected");
+      }
+
+      var baseEntries = [
+        ["webhook_id", SYNTH_WEBHOOK_ID],
+        ["email", SYNTH_EMAIL],
+        ["otp", SYNTH_OTP_SIGNUP],
+        ["action", "signup"],
+        ["timestamp", NOW_TS],
+        [badName, SYNTH_NONCE],
+        ["signature_version", KEYSTACK_SIGNATURE_VERSION_],
+        ["signature", SYNTH_ALT_HEX],
+      ];
+      var replacedJson = "{";
+      for (var j = 0; j < baseEntries.length; j++) {
+        if (j > 0) replacedJson += ",";
+        replacedJson +=
+          JSON.stringify(baseEntries[j][0]) + ":" + JSON.stringify(baseEntries[j][1]);
+      }
+      replacedJson += "}";
+      var replacedRes = validatePayload_(JSON.parse(replacedJson), NOW_SEC, 300);
+      if (replacedRes.ok || replacedRes.error !== "unexpected_payload_fields") {
+        throw new Error("inherited_replaced_key_not_rejected");
+      }
+
+      var extraObj = makeSyntheticPayload();
+      extraObj = JSON.parse(
+        JSON.stringify(extraObj).slice(0, -1) + "," + JSON.stringify(badName) + ':"x"}'
+      );
+      var extraRes = validatePayload_(extraObj, NOW_SEC, 300);
+      if (extraRes.ok || extraRes.error !== "unexpected_payload_fields") {
+        throw new Error("inherited_extra_key_not_rejected");
+      }
+    }
+    return "object_create_null_and_hasOwn_ok";
+  });
+
+  runCheck("optional_header_validation", function () {
+    var validPayload = makeSyntheticPayload();
+    var headersOk = {};
+    headersOk["X-KeyStack-Signature-Version"] = validPayload.signature_version;
+    headersOk["X-KeyStack-Webhook-Id"] = validPayload.webhook_id;
+    headersOk["X-KeyStack-Timestamp"] = validPayload.timestamp;
+    headersOk["X-KeyStack-Nonce"] = validPayload.nonce;
+    headersOk["X-KeyStack-Signature"] = validPayload.signature;
+    headersOk.hasOwnProperty = "shadowed";
+    headersOk.constructor = "shadowed";
+    headersOk.toString = "shadowed";
+    var shadowProtoJson =
+      JSON.stringify(headersOk).slice(0, -1) + ',"__proto__":"shadowed"}';
+    var okRes = validateOptionalHeaders_(JSON.parse(shadowProtoJson), validPayload);
+    if (!okRes.ok) {
+      throw new Error("valid_or_shadowed_headers_rejected");
+    }
+
+    var headersMismatch = { "X-KeyStack-Webhook-Id": "msg_other_0000000000000002" };
+    var mismatchRes = validateOptionalHeaders_(headersMismatch, validPayload);
+    if (mismatchRes.ok || mismatchRes.error !== "header_mismatch_webhook_id") {
+      throw new Error("mismatched_header_not_rejected");
+    }
+    return "shadowed_and_mismatch_ok";
+  });
+
+  runCheck("timestamp_and_nonce_validation", function () {
+    var stale = validatePayload_(
+      makeSyntheticPayload({ timestamp: String(NOW_SEC - 301) }),
+      NOW_SEC,
+      300
+    );
+    if (stale.ok || stale.error !== "stale_timestamp") {
+      throw new Error("stale_timestamp_not_rejected");
+    }
+    var future = validatePayload_(
+      makeSyntheticPayload({ timestamp: String(NOW_SEC + 301) }),
+      NOW_SEC,
+      300
+    );
+    if (future.ok || future.error !== "stale_timestamp") {
+      throw new Error("future_timestamp_not_rejected");
+    }
+    var badTs = validatePayload_(
+      makeSyntheticPayload({ timestamp: "not-a-number" }),
+      NOW_SEC,
+      300
+    );
+    if (badTs.ok || badTs.error !== "invalid_timestamp") {
+      throw new Error("non_integer_timestamp_not_rejected");
+    }
+    var badNonces = ["UPPERCASE00000000000000000000000", "short", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"];
+    for (var i = 0; i < badNonces.length; i++) {
+      var nRes = validatePayload_(makeSyntheticPayload({ nonce: badNonces[i] }), NOW_SEC, 300);
+      if (nRes.ok || nRes.error !== "invalid_nonce") {
+        throw new Error("invalid_nonce_not_rejected");
+      }
+    }
+    return "bounds_enforced";
+  });
+
+  runCheck("content_service_json_output", function () {
+    var out = jsonOutput_({ ok: true, check: "selftest" });
+    if (out.getMimeType() !== ContentService.MimeType.JSON) {
+      throw new Error("mime_type_not_json");
+    }
+    var parsed = JSON.parse(out.getContent());
+    if (!parsed || parsed.ok !== true || parsed.check !== "selftest") {
+      throw new Error("json_roundtrip_mismatch");
+    }
+    return "json_mime_and_roundtrip_ok";
+  });
+
+  // LockService round-trip using a short 500ms timeout; never blocks or mutates production state.
+  try {
+    var lock = LockService.getScriptLock();
+    var acquired = lock.tryLock(500);
+    if (!acquired) {
+      recordCheck("script_lock_roundtrip", "SKIP", "lock_busy");
+    } else {
+      try {
+        recordCheck("script_lock_roundtrip", "PASS", "acquired_and_released");
+      } finally {
+        lock.releaseLock();
+      }
+    }
+  } catch (lockErr) {
+    recordCheck(
+      "script_lock_roundtrip",
+      "FAIL",
+      lockErr && lockErr.message ? String(lockErr.message).slice(0, 80) : "lock_error"
+    );
+  }
+
+  // Temporary ScriptProperties round-trip with strict cleanup in finally.
+  var tempProps = null;
+  var createdTempKeys = [];
+  try {
+    tempProps = PropertiesService.getScriptProperties();
+    var uuid = Utilities.getUuid().replace(/[^a-zA-Z0-9_-]/g, "");
+    var tempPrefix = "__keystack_selftest_" + uuid + "_";
+    var tempKey = tempPrefix + "probe";
+    var tempVal = "ok";
+    if (tempProps.getProperty(tempKey) !== null) {
+      recordCheck("script_properties_temp_roundtrip", "SKIP", "temp_key_collision");
+    } else {
+      // Record key only after confirming it does not exist, immediately before attempting write.
+      createdTempKeys.push(tempKey);
+      tempProps.setProperty(tempKey, tempVal);
+      var readBack = tempProps.getProperty(tempKey);
+      if (readBack !== tempVal) {
+        throw new Error("temp_property_readback_mismatch");
+      }
+      recordCheck("script_properties_temp_roundtrip", "PASS", "write_read_cleanup_ok");
+    }
+  } catch (propErr) {
+    var propTestError =
+      propErr && propErr.message ? String(propErr.message).slice(0, 80) : "prop_error";
+    recordCheck("script_properties_temp_roundtrip", "FAIL", propTestError);
+  } finally {
+    for (var kIdx = 0; kIdx < createdTempKeys.length; kIdx++) {
+      var k = createdTempKeys[kIdx];
+      try {
+        tempProps.deleteProperty(k);
+        if (tempProps.getProperty(k) !== null) {
+          tempPropertiesCleaned = false;
+        }
+      } catch (_cleanupErr) {
+        tempPropertiesCleaned = false;
+      }
+    }
+  }
+
+  if (!tempPropertiesCleaned) {
+    recordCheck("script_properties_temp_cleanup", "FAIL", "temp_key_cleanup_incomplete");
+  }
+
+  var result = {
+    ok: failed === 0 && tempPropertiesCleaned,
+    runtimeChecksPassed: passed,
+    runtimeChecksFailed: failed,
+    runtimeChecksSkipped: skipped,
+    checks: checks,
+    skippedChecks: skippedChecks,
+    mailAppInvoked: false,
+    productionStateModified: false,
+    tempPropertiesCleaned: tempPropertiesCleaned,
+    timestampUtc: new Date(NOW_SEC * 1000).toISOString(),
+  };
+  if (typeof Logger !== "undefined" && Logger && typeof Logger.log === "function") {
+    Logger.log(JSON.stringify(result));
+  }
+  return result;
+}
+
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
@@ -1324,6 +1708,7 @@ if (typeof module !== "undefined" && module.exports) {
     resetCorruptRateLimitState: resetCorruptRateLimitState,
     cleanupExpiredRecords: cleanupExpiredRecords,
     reconcileWebhookRecord: reconcileWebhookRecord,
+    runKeyStackRuntimeSelfTest: runKeyStackRuntimeSelfTest,
     buildCanonicalMessage_: buildCanonicalMessage_,
     computeHmacSha256Hex_: computeHmacSha256Hex_,
     constantTimeEqualHex_: constantTimeEqualHex_,

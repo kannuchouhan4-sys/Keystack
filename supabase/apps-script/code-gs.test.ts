@@ -35,7 +35,9 @@ interface AppsScriptEnvOptions {
   onGetProperties?: () => void;
   onSetProperties?: (batch: Record<string, string>, store: Map<string, string>) => void;
   onSetProperty?: (key: string, value: string, store: Map<string, string>) => void;
+  onDeleteProperty?: (key: string, store: Map<string, string>) => void;
   onSendEmail?: (mail: SentMail, stateSnapshot: Record<string, string>) => void;
+  getUuid?: () => string;
   nowMs?: () => number;
 }
 
@@ -69,6 +71,18 @@ interface AppsScriptModule {
     webhookId: string,
     resolution: string,
   ): { ok: boolean; state?: string; error?: string; currentState?: string; uncertain?: boolean };
+  runKeyStackRuntimeSelfTest(): {
+    ok: boolean;
+    runtimeChecksPassed: number;
+    runtimeChecksFailed: number;
+    runtimeChecksSkipped: number;
+    checks: Array<{ name: string; status: string; detail?: string }>;
+    skippedChecks: string[];
+    mailAppInvoked: boolean;
+    productionStateModified: boolean;
+    tempPropertiesCleaned: boolean;
+    timestampUtc: string;
+  };
 }
 
 function toSignedJavaBytes(buf: Buffer): number[] {
@@ -88,6 +102,7 @@ function createMockAppsScriptEnv(options?: AppsScriptEnvOptions) {
     }),
   );
   const sentMails: SentMail[] = [];
+  const logs: string[] = [];
   const stateHistory: Array<{ key: string; state: string }> = [];
   let lockHeld = false;
   let tryLockCalls = 0;
@@ -138,6 +153,9 @@ function createMockAppsScriptEnv(options?: AppsScriptEnvOptions) {
       }
     },
     deleteProperty(key: string): void {
+      if (options?.onDeleteProperty) {
+        options.onDeleteProperty(key, store);
+      }
       store.delete(key);
     },
   };
@@ -159,6 +177,11 @@ function createMockAppsScriptEnv(options?: AppsScriptEnvOptions) {
     },
     PropertiesService: {
       getScriptProperties: () => scriptProps,
+    },
+    Logger: {
+      log(msg: string): void {
+        logs.push(String(msg));
+      },
     },
     LockService: {
       getScriptLock: () => ({
@@ -200,6 +223,9 @@ function createMockAppsScriptEnv(options?: AppsScriptEnvOptions) {
         return {
           getBytes: () => toSignedJavaBytes(Buffer.from(str, "utf8")),
         };
+      },
+      getUuid(): string {
+        return options?.getUuid ? options.getUuid() : crypto.randomUUID();
       },
     },
     MailApp: {
@@ -245,6 +271,7 @@ function createMockAppsScriptEnv(options?: AppsScriptEnvOptions) {
     api: sandbox.module.exports,
     store,
     sentMails,
+    logs,
     stateHistory,
     setNowSec(sec: number) {
       currentNowMs = sec * 1000;
@@ -1210,4 +1237,162 @@ test("Allowlist hardening regression: rejects inherited property names in action
 
   assert.equal(env.sentMails.length, 2);
 });
+
+test("runKeyStackRuntimeSelfTest verifies V8 helpers safely without email, production mutations, or secret leaks", () => {
+  const existingWebhookKey = webhookKeyFor("msg_prod_keep");
+  const existingNonceKey = nonceKeyFor(nonceHex(1501));
+  const existingRecipientKey = recipientKeyFor(TEST_EMAIL);
+  const initialProps: Record<string, string> = {
+    [existingWebhookKey]: JSON.stringify({
+      s: "DELIVERED",
+      t: TEST_BASE_SEC - 10,
+      u: TEST_BASE_SEC - 10,
+    }),
+    [existingNonceKey]: String(TEST_BASE_SEC - 10),
+    [existingRecipientKey]: JSON.stringify([TEST_BASE_SEC - 10]),
+    "g:rate": JSON.stringify({
+      m: [TEST_BASE_SEC - 10],
+      h: [TEST_BASE_SEC - 10],
+      dk: new Date(TEST_BASE_SEC * 1000).toISOString().slice(0, 10),
+      dc: 1,
+    }),
+  };
+  const env = createMockAppsScriptEnv({ initialProps });
+  const beforeSnapshot = Object.fromEntries(env.store.entries());
+
+  const report = env.api.runKeyStackRuntimeSelfTest();
+  assert.equal(report.ok, true);
+  assert.equal(report.runtimeChecksPassed, 12);
+  assert.equal(report.runtimeChecksFailed, 0);
+  assert.equal(report.runtimeChecksSkipped, 0);
+  assert.equal(report.mailAppInvoked, false);
+  assert.equal(report.productionStateModified, false);
+  assert.equal(report.tempPropertiesCleaned, true);
+  assert.equal(report.skippedChecks.some((s) => s.includes("MailApp.sendEmail")), true);
+  assert.equal(report.skippedChecks.some((s) => s.includes("doPost")), true);
+  assert.equal(env.sentMails.length, 0);
+  assert.equal(env.getLockStats().lockHeld, false);
+
+  // Every pre-existing Script Property is untouched and zero temp keys remain.
+  assert.deepEqual(Object.fromEntries(env.store.entries()), beforeSnapshot);
+  assert.equal(
+    Array.from(env.store.keys()).some((k) => k.startsWith("__keystack_selftest_")),
+    false,
+  );
+
+  // Returned JSON must never leak secrets, HMAC digests, emails, OTPs, nonces, or webhook IDs.
+  const serialized = JSON.stringify(report);
+  assert.equal(env.logs.length, 1);
+  assert.equal(env.logs[0], serialized);
+  assert.equal(serialized.includes(TEST_HMAC_SECRET), false);
+  assert.equal(serialized.includes("keystack-selftest-only-hmac-key"), false);
+  assert.equal(serialized.includes("@"), false);
+  assert.equal(serialized.includes("000123"), false);
+  assert.equal(serialized.includes("042009"), false);
+  assert.equal(serialized.includes("msg_selftest"), false);
+  assert.equal(/[a-f0-9]{64}/.test(serialized), false);
+  assert.equal(/[a-f0-9]{32}/.test(serialized), false);
+
+  // Lock contention skips script_lock_roundtrip cleanly without releasing an unacquired lock.
+  const busyEnv = createMockAppsScriptEnv({
+    initialProps,
+    tryLockBehavior: () => false,
+  });
+  const busyReport = busyEnv.api.runKeyStackRuntimeSelfTest();
+  assert.equal(busyReport.ok, true);
+  assert.equal(busyReport.runtimeChecksSkipped, 1);
+  assert.equal(busyEnv.getLockStats().releaseCalls, 0);
+  assert.equal(
+    busyReport.checks.find((c) => c.name === "script_lock_roundtrip")?.status,
+    "SKIP",
+  );
+  assert.equal(busyEnv.sentMails.length, 0);
+
+  // Partial write failure still cleans up the temp key in finally without touching production keys.
+  const writeFailEnv = createMockAppsScriptEnv({
+    initialProps,
+    onSetProperty: (key, value, store) => {
+      if (key.startsWith("__keystack_selftest_")) {
+        store.set(key, value); // simulate partial write before error
+        throw new Error("simulated_temp_write_failure");
+      }
+    },
+  });
+  const writeFailReport = writeFailEnv.api.runKeyStackRuntimeSelfTest();
+  assert.equal(writeFailReport.ok, false);
+  assert.equal(writeFailReport.runtimeChecksFailed, 1);
+  assert.equal(writeFailReport.tempPropertiesCleaned, true);
+  assert.deepEqual(Object.fromEntries(writeFailEnv.store.entries()), beforeSnapshot);
+  assert.equal(writeFailEnv.sentMails.length, 0);
+
+  // Cleanup failure sets tempPropertiesCleaned: false and ok: false.
+  const cleanupFailEnv = createMockAppsScriptEnv({
+    initialProps,
+    onDeleteProperty: (key) => {
+      if (key.startsWith("__keystack_selftest_")) {
+        throw new Error("simulated_cleanup_failure");
+      }
+    },
+  });
+  const cleanupFailReport = cleanupFailEnv.api.runKeyStackRuntimeSelfTest();
+  assert.equal(cleanupFailReport.ok, false);
+  assert.equal(cleanupFailReport.tempPropertiesCleaned, false);
+  assert.equal(
+    cleanupFailReport.checks.some((c) => c.name === "script_properties_temp_cleanup"),
+    true,
+  );
+  assert.equal(cleanupFailEnv.sentMails.length, 0);
+});
+
+test("runKeyStackRuntimeSelfTest skips without overwriting or deleting a pre-existing colliding temporary key", () => {
+  const fixedUuid = "11111111-2222-3333-4444-555555555555";
+  const collidingKey = `__keystack_selftest_${fixedUuid}_probe`;
+  const collidingOriginalValue = "pre_existing_sentinel_value";
+  let setCalledForCollidingKey = false;
+  let deleteCalledForCollidingKey = false;
+
+  const collisionEnv = createMockAppsScriptEnv({
+    initialProps: {
+      [collidingKey]: collidingOriginalValue,
+    },
+    getUuid: () => fixedUuid,
+    onSetProperty: (key) => {
+      if (key === collidingKey) {
+        setCalledForCollidingKey = true;
+      }
+    },
+    onDeleteProperty: (key) => {
+      if (key === collidingKey) {
+        deleteCalledForCollidingKey = true;
+      }
+    },
+  });
+  const beforeSnapshot = Object.fromEntries(collisionEnv.store.entries());
+
+  const report = collisionEnv.api.runKeyStackRuntimeSelfTest();
+  assert.equal(report.ok, true);
+  assert.equal(report.runtimeChecksFailed, 0);
+  assert.equal(report.runtimeChecksSkipped, 1);
+  assert.equal(report.tempPropertiesCleaned, true);
+  assert.equal(report.mailAppInvoked, false);
+  assert.equal(report.productionStateModified, false);
+  const tempCheck = report.checks.find((c) => c.name === "script_properties_temp_roundtrip");
+  assert.ok(tempCheck);
+  assert.deepEqual(
+    { ...tempCheck },
+    { name: "script_properties_temp_roundtrip", status: "SKIP", detail: "temp_key_collision" },
+  );
+  assert.equal(setCalledForCollidingKey, false);
+  assert.equal(deleteCalledForCollidingKey, false);
+  assert.equal(collisionEnv.store.get(collidingKey), collidingOriginalValue);
+  assert.deepEqual(Object.fromEntries(collisionEnv.store.entries()), beforeSnapshot);
+  assert.equal(collisionEnv.sentMails.length, 0);
+
+  const serialized = JSON.stringify(report);
+  assert.equal(serialized.includes(fixedUuid), false);
+  assert.equal(serialized.includes(collidingOriginalValue), false);
+  assert.equal(serialized.includes(TEST_HMAC_SECRET), false);
+});
+
+
 
