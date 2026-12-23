@@ -18,8 +18,11 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.runtime.remember
 import com.example.ui.theme.VaultShapes
 import com.example.ui.theme.VaultTheme
+import com.example.ui.theme.vaultPressScale
 
 /**
  * Refined Midnight Luxe card container with 22dp squircle corners and subtle border.
@@ -54,12 +57,16 @@ fun VaultCard(
     }
 
     if (onClick != null) {
+        val interactionSource = remember { MutableInteractionSource() }
         Surface(
             onClick = onClick,
+            interactionSource = interactionSource,
             shape = shape,
             color = containerColor,
             border = border,
-            modifier = modifier.then(shadowModifier)
+            modifier = modifier
+                .then(shadowModifier)
+                .vaultPressScale(interactionSource = interactionSource, pressedScale = 0.985f)
         ) {
             Column(
                 modifier = Modifier

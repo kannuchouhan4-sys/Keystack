@@ -35,10 +35,17 @@ private val MidnightLuxeColorScheme = darkColorScheme(
     onSurface = MidnightLuxeColors.TextPrimary,
     surfaceVariant = MidnightLuxeColors.SurfaceElevated,
     onSurfaceVariant = MidnightLuxeColors.TextSecondary,
+    surfaceContainerLowest = MidnightLuxeColors.Background,
+    surfaceContainerLow = MidnightLuxeColors.BackgroundSecondary,
+    surfaceContainer = MidnightLuxeColors.Surface,
+    surfaceContainerHigh = MidnightLuxeColors.SurfaceElevated,
+    surfaceContainerHighest = Color(0xFF23324D),
     outline = MidnightLuxeColors.Border,
     outlineVariant = MidnightLuxeColors.BorderSubtle,
     error = MidnightLuxeColors.Error,
-    onError = MidnightLuxeColors.OnAccent
+    onError = MidnightLuxeColors.OnAccent,
+    errorContainer = Color(0x2EE58A98),
+    onErrorContainer = MidnightLuxeColors.TextPrimary
 )
 
 private val SoftLuxeColorScheme = lightColorScheme(
@@ -56,10 +63,17 @@ private val SoftLuxeColorScheme = lightColorScheme(
     onSurface = SoftLuxeColors.TextPrimary,
     surfaceVariant = SoftLuxeColors.Background,
     onSurfaceVariant = SoftLuxeColors.TextSecondary,
+    surfaceContainerLowest = Color(0xFFFFFFFF),
+    surfaceContainerLow = Color(0xFFFAFBFD),
+    surfaceContainer = SoftLuxeColors.Surface,
+    surfaceContainerHigh = Color(0xFFF1F3F8),
+    surfaceContainerHighest = Color(0xFFE7EBF3),
     outline = SoftLuxeColors.Border,
     outlineVariant = SoftLuxeColors.BorderSubtle,
     error = SoftLuxeColors.Error,
-    onError = SoftLuxeColors.OnAccent
+    onError = SoftLuxeColors.OnAccent,
+    errorContainer = Color(0x1FC75C70),
+    onErrorContainer = SoftLuxeColors.TextPrimary
 )
 
 enum class AppThemeMode(val storageKey: String) {
@@ -90,7 +104,7 @@ object VaultTheme {
 
 @Composable
 private fun animateVaultColorScheme(target: ColorScheme, reducedMotion: Boolean): ColorScheme {
-    val spec = tween<Color>(durationMillis = if (reducedMotion) 0 else 280)
+    val spec = tween<Color>(durationMillis = if (reducedMotion) 0 else VaultMotion.ThemeSwitch)
     return target.copy(
         primary = animateColorAsState(target.primary, spec, label = "primary").value,
         onPrimary = animateColorAsState(target.onPrimary, spec, label = "onPrimary").value,
@@ -146,7 +160,7 @@ fun KeyStackTheme(
     val targetScheme = if (useDark) MidnightLuxeColorScheme else SoftLuxeColorScheme
     val animatedScheme = animateVaultColorScheme(targetScheme, reducedMotion)
     val baseExtended = if (useDark) DarkVaultExtendedColors else LightVaultExtendedColors
-    val spec = tween<Color>(durationMillis = if (reducedMotion) 0 else 280)
+    val spec = tween<Color>(durationMillis = if (reducedMotion) 0 else VaultMotion.ThemeSwitch)
     val animatedExtended = baseExtended.copy(
         backgroundSecondary = animateColorAsState(baseExtended.backgroundSecondary, spec, label = "bgSec").value,
         surfaceElevated = animateColorAsState(baseExtended.surfaceElevated, spec, label = "surfElev").value,
@@ -155,6 +169,7 @@ fun KeyStackTheme(
         border = animateColorAsState(baseExtended.border, spec, label = "border").value,
         borderSubtle = animateColorAsState(baseExtended.borderSubtle, spec, label = "borderSubtle").value,
         success = animateColorAsState(baseExtended.success, spec, label = "success").value,
+        warning = animateColorAsState(baseExtended.warning, spec, label = "warning").value,
         error = animateColorAsState(baseExtended.error, spec, label = "extError").value,
         glassFill = animateColorAsState(baseExtended.glassFill, spec, label = "glassFill").value,
         glassFillElevated = animateColorAsState(baseExtended.glassFillElevated, spec, label = "glassFillElev").value,

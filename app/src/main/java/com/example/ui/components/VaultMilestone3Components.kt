@@ -1,8 +1,10 @@
 package com.example.ui.components
 
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -65,9 +67,12 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.graphics.graphicsLayer
+import com.example.ui.theme.VaultMotion
 import com.example.ui.theme.VaultShapes
 import com.example.ui.theme.VaultSpacing
 import com.example.ui.theme.VaultTheme
+import com.example.ui.theme.vaultPressScale
 
 /**
  * Refined Midnight Luxe Canvas illustration representing organized documents resting inside a vault.
@@ -308,12 +313,6 @@ fun VaultBottomBar(
     modifier: Modifier = Modifier
 ) {
     val plusInteraction = remember { MutableInteractionSource() }
-    val plusPressed by plusInteraction.collectIsPressedAsState()
-    val plusScale by animateFloatAsState(
-        targetValue = if (plusPressed && !VaultTheme.isReducedMotion) 0.92f else 1f,
-        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-        label = "vault_plus_scale"
-    )
 
     Box(
         modifier = modifier
@@ -374,7 +373,7 @@ fun VaultBottomBar(
                         modifier = Modifier
                             .offset(y = (-2).dp)
                             .size(56.dp)
-                            .scale(plusScale)
+                            .vaultPressScale(interactionSource = plusInteraction, pressedScale = 0.92f)
                             .shadow(
                                 elevation = 10.dp,
                                 shape = RoundedCornerShape(20.dp),
@@ -418,17 +417,43 @@ private fun BottomNavItem(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val contentColor = if (selected) {
-        MaterialTheme.colorScheme.primary
-    } else {
-        MaterialTheme.colorScheme.onSurfaceVariant
-    }
+    val reducedMotion = VaultTheme.isReducedMotion
+    val interactionSource = remember { MutableInteractionSource() }
+    val contentColor by animateColorAsState(
+        targetValue = if (selected) {
+            MaterialTheme.colorScheme.primary
+        } else {
+            MaterialTheme.colorScheme.onSurfaceVariant
+        },
+        animationSpec = tween(if (reducedMotion) 0 else VaultMotion.Quick),
+        label = "bottom_nav_tint"
+    )
+    val pillColor by animateColorAsState(
+        targetValue = if (selected) {
+            VaultTheme.colors.accentSoftContainer
+        } else {
+            Color.Transparent
+        },
+        animationSpec = tween(if (reducedMotion) 0 else VaultMotion.Quick),
+        label = "bottom_nav_pill"
+    )
+    val iconScale by animateFloatAsState(
+        targetValue = if (selected && !reducedMotion) 1.08f else 1f,
+        animationSpec = VaultMotion.pressSpring(),
+        label = "bottom_nav_icon_scale"
+    )
 
     Column(
         modifier = modifier
             .minimumInteractiveComponentSize()
+            .vaultPressScale(interactionSource = interactionSource, pressedScale = 0.94f)
             .clip(RoundedCornerShape(18.dp))
-            .clickable(onClick = onClick)
+            .background(pillColor)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = androidx.compose.foundation.LocalIndication.current,
+                onClick = onClick
+            )
             .padding(vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
@@ -437,7 +462,12 @@ private fun BottomNavItem(
             imageVector = if (selected) selectedIcon else unselectedIcon,
             contentDescription = label,
             tint = contentColor,
-            modifier = Modifier.size(22.dp)
+            modifier = Modifier
+                .size(22.dp)
+                .graphicsLayer {
+                    scaleX = iconScale
+                    scaleY = iconScale
+                }
         )
         Spacer(modifier = Modifier.height(3.dp))
         Text(
@@ -681,21 +711,44 @@ fun VaultFilterChip(
     modifier: Modifier = Modifier,
     leadingIcon: ImageVector? = null
 ) {
-    Surface(
-        onClick = onClick,
-        shape = RoundedCornerShape(24.dp),
-        color = if (selected) {
+    val reducedMotion = VaultTheme.isReducedMotion
+    val interactionSource = remember { MutableInteractionSource() }
+    val bgColor by animateColorAsState(
+        targetValue = if (selected) {
             MaterialTheme.colorScheme.primary
         } else if (VaultTheme.colors.isDark) {
             VaultTheme.colors.glassFill
         } else {
             MaterialTheme.colorScheme.surface
         },
-        border = BorderStroke(
-            width = 1.dp,
-            color = if (selected) MaterialTheme.colorScheme.primary else VaultTheme.colors.border
-        ),
-        modifier = modifier.minimumInteractiveComponentSize()
+        animationSpec = tween(if (reducedMotion) 0 else VaultMotion.Quick),
+        label = "chip_bg"
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (selected) MaterialTheme.colorScheme.primary else VaultTheme.colors.border,
+        animationSpec = tween(if (reducedMotion) 0 else VaultMotion.Quick),
+        label = "chip_border"
+    )
+    val labelColor by animateColorAsState(
+        targetValue = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+        animationSpec = tween(if (reducedMotion) 0 else VaultMotion.Quick),
+        label = "chip_label"
+    )
+    val iconTint by animateColorAsState(
+        targetValue = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+        animationSpec = tween(if (reducedMotion) 0 else VaultMotion.Quick),
+        label = "chip_icon"
+    )
+
+    Surface(
+        onClick = onClick,
+        interactionSource = interactionSource,
+        shape = RoundedCornerShape(24.dp),
+        color = bgColor,
+        border = BorderStroke(width = 1.dp, color = borderColor),
+        modifier = modifier
+            .minimumInteractiveComponentSize()
+            .vaultPressScale(interactionSource = interactionSource, pressedScale = 0.95f)
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
@@ -705,7 +758,7 @@ fun VaultFilterChip(
                 Icon(
                     imageVector = leadingIcon,
                     contentDescription = null,
-                    tint = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    tint = iconTint,
                     modifier = Modifier.size(16.dp)
                 )
                 Spacer(modifier = Modifier.width(6.dp))
@@ -713,7 +766,7 @@ fun VaultFilterChip(
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelLarge,
-                color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
+                color = labelColor
             )
         }
     }

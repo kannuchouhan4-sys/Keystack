@@ -1,5 +1,6 @@
 package com.example.ui.screens.login
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
@@ -35,7 +36,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -50,6 +54,7 @@ import com.example.ui.components.VaultLogo
 import com.example.ui.components.VaultTextField
 import com.example.ui.components.VaultTopBar
 import com.example.ui.theme.AppThemeMode
+import com.example.ui.theme.VaultMotion
 import com.example.ui.theme.VaultSpacing
 import com.example.ui.theme.VaultTheme
 import com.example.viewmodel.AuthUiState
@@ -186,12 +191,19 @@ fun LoginEmailScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        if (uiState.termsError != null) {
+                        val reducedMotion = VaultTheme.isReducedMotion
+                        AnimatedVisibility(
+                            visible = uiState.termsError != null,
+                            enter = VaultMotion.bannerEnter(reducedMotion),
+                            exit = VaultMotion.bannerExit(reducedMotion)
+                        ) {
                             Text(
-                                text = uiState.termsError,
+                                text = uiState.termsError.orEmpty(),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = VaultTheme.colors.error,
-                                modifier = Modifier.padding(start = 12.dp, top = 2.dp)
+                                modifier = Modifier
+                                    .padding(start = 12.dp, top = 2.dp)
+                                    .semantics { liveRegion = LiveRegionMode.Polite }
                             )
                         }
                     }
@@ -212,9 +224,16 @@ fun LoginEmailScreen(
                         )
                     )
 
-                    if (uiState.emailBanner != null) {
-                        Spacer(modifier = Modifier.height(VaultSpacing.Md))
-                        VaultIntegrationBanner(banner = uiState.emailBanner)
+                    val reducedMotionBanner = VaultTheme.isReducedMotion
+                    AnimatedVisibility(
+                        visible = uiState.emailBanner != null,
+                        enter = VaultMotion.bannerEnter(reducedMotionBanner),
+                        exit = VaultMotion.bannerExit(reducedMotionBanner)
+                    ) {
+                        Column {
+                            Spacer(modifier = Modifier.height(VaultSpacing.Md))
+                            VaultIntegrationBanner(banner = uiState.emailBanner)
+                        }
                     }
 
                     Spacer(modifier = Modifier.height(VaultSpacing.Sm))

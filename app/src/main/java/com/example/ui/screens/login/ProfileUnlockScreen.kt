@@ -49,6 +49,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -195,9 +198,13 @@ fun ProfileUnlockScreen(
 
                         Spacer(modifier = Modifier.height(VaultSpacing.Lg))
 
+                        val reducedMotion = VaultTheme.isReducedMotion
                         AnimatedContent(
                             targetState = activeMethod,
-                            transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(160)) },
+                            transitionSpec = {
+                                fadeIn(tween(if (reducedMotion) 0 else 200)) togetherWith
+                                    fadeOut(tween(if (reducedMotion) 0 else 160))
+                            },
                             label = "unlock_method_content"
                         ) { method ->
                             if (method == ProfileSecurityMethod.PIN) {
@@ -217,7 +224,8 @@ fun ProfileUnlockScreen(
                                             text = combinedError,
                                             style = MaterialTheme.typography.bodySmall,
                                             color = VaultTheme.colors.error,
-                                            textAlign = TextAlign.Center
+                                            textAlign = TextAlign.Center,
+                                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
                                         )
                                     }
                                 }

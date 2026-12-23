@@ -1,5 +1,6 @@
 package com.example.ui.screens.account
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -50,6 +51,7 @@ import com.example.ui.components.VaultIntegrationBanner
 import com.example.ui.components.VaultSquircleIcon
 import com.example.ui.components.VaultTopBar
 import com.example.ui.screens.profile.ProfileMenuRow
+import com.example.ui.theme.VaultMotion
 import com.example.ui.theme.VaultSpacing
 import com.example.ui.theme.VaultTheme
 import com.example.viewmodel.AuthUiState
@@ -172,11 +174,18 @@ fun AccountSettingsScreen(
                     }
                 }
 
-                uiState.accountBanner?.let { banner ->
-                    VaultIntegrationBanner(
-                        banner = banner,
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                val reducedMotion = VaultTheme.isReducedMotion
+                AnimatedVisibility(
+                    visible = uiState.accountBanner != null,
+                    enter = VaultMotion.bannerEnter(reducedMotion),
+                    exit = VaultMotion.bannerExit(reducedMotion)
+                ) {
+                    uiState.accountBanner?.let { banner ->
+                        VaultIntegrationBanner(
+                            banner = banner,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
                 }
 
                 if (authenticated != null) {

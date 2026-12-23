@@ -8,12 +8,6 @@ import android.content.Intent
 import android.content.IntentFilter
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
-import androidx.compose.animation.core.EaseOutCubic
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -68,6 +62,7 @@ import com.example.ui.screens.registration.RegistrationSuccessScreen
 import com.example.ui.screens.registration.SecurityConfirmationScreen
 import com.example.ui.screens.registration.SecuritySetupScreen
 import com.example.ui.theme.AppThemeMode
+import com.example.ui.theme.VaultMotion
 import com.example.ui.theme.VaultTheme
 import com.example.viewmodel.AuthViewModel
 import com.example.viewmodel.BackupViewModel
@@ -178,25 +173,73 @@ fun AppNavigation(
         RegistrationUiState()
     }
 
-    val forwardEnter: EnterTransition = if (reducedMotion) {
-        EnterTransition.None
-    } else {
-        fadeIn(tween(260)) + slideInHorizontally(tween(300, easing = EaseOutCubic)) { it / 12 }
+    // Unified route-aware motion choreography honoring system reduced motion.
+    val resolveEnter: (String?, String?) -> EnterTransition = { from, to ->
+        when {
+            reducedMotion -> EnterTransition.None
+            from == AppRoutes.SPLASH && to == AppRoutes.WELCOME -> VaultMotion.welcomeEnter(false)
+            from == AppRoutes.SPLASH -> VaultMotion.authEnter(false)
+            VaultMotion.isPrimaryTab(from) && VaultMotion.isPrimaryTab(to) ->
+                VaultMotion.tabEnter(from, to, false)
+            to == AppRoutes.DOCUMENT_VIEWER -> VaultMotion.viewerEnter(false)
+            VaultMotion.classifyRoute(to) == VaultMotion.TransitionFamily.MODAL ->
+                VaultMotion.modalEnter(false)
+            VaultMotion.classifyRoute(to) == VaultMotion.TransitionFamily.PROFILE_SWITCH ->
+                VaultMotion.profileSwitchEnter(false)
+            VaultMotion.classifyRoute(from) == VaultMotion.TransitionFamily.PROFILE_SWITCH &&
+                to == AppRoutes.PROFILE_UNLOCK -> VaultMotion.profileSwitchEnter(false)
+            VaultMotion.classifyRoute(to) == VaultMotion.TransitionFamily.AUTH ->
+                VaultMotion.authEnter(false)
+            else -> VaultMotion.forwardEnter(false)
+        }
     }
-    val forwardExit: ExitTransition = if (reducedMotion) {
-        ExitTransition.None
-    } else {
-        fadeOut(tween(200)) + slideOutHorizontally(tween(280, easing = EaseOutCubic)) { -it / 16 }
+    val resolveExit: (String?, String?) -> ExitTransition = { from, to ->
+        when {
+            reducedMotion -> ExitTransition.None
+            from == AppRoutes.SPLASH -> VaultMotion.splashExit(false)
+            VaultMotion.isPrimaryTab(from) && VaultMotion.isPrimaryTab(to) ->
+                VaultMotion.tabExit(from, to, false)
+            to == AppRoutes.DOCUMENT_VIEWER -> VaultMotion.viewerExit(false)
+            VaultMotion.classifyRoute(to) == VaultMotion.TransitionFamily.MODAL ->
+                VaultMotion.modalExit(false)
+            VaultMotion.classifyRoute(from) == VaultMotion.TransitionFamily.PROFILE_SWITCH ||
+                VaultMotion.classifyRoute(to) == VaultMotion.TransitionFamily.PROFILE_SWITCH ->
+                VaultMotion.profileSwitchExit(false)
+            VaultMotion.classifyRoute(to) == VaultMotion.TransitionFamily.AUTH ->
+                VaultMotion.authExit(false)
+            else -> VaultMotion.forwardExit(false)
+        }
     }
-    val popEnter: EnterTransition = if (reducedMotion) {
-        EnterTransition.None
-    } else {
-        fadeIn(tween(240)) + slideInHorizontally(tween(280, easing = EaseOutCubic)) { -it / 16 }
+    val resolvePopEnter: (String?, String?) -> EnterTransition = { from, to ->
+        when {
+            reducedMotion -> EnterTransition.None
+            VaultMotion.isPrimaryTab(from) && VaultMotion.isPrimaryTab(to) ->
+                VaultMotion.tabEnter(from, to, false)
+            from == AppRoutes.DOCUMENT_VIEWER -> VaultMotion.viewerPopEnter(false)
+            VaultMotion.classifyRoute(from) == VaultMotion.TransitionFamily.MODAL ->
+                VaultMotion.modalPopEnter(false)
+            VaultMotion.classifyRoute(from) == VaultMotion.TransitionFamily.PROFILE_SWITCH ||
+                VaultMotion.classifyRoute(to) == VaultMotion.TransitionFamily.PROFILE_SWITCH ->
+                VaultMotion.profileSwitchEnter(false)
+            VaultMotion.classifyRoute(from) == VaultMotion.TransitionFamily.AUTH ->
+                VaultMotion.authPopEnter(false)
+            else -> VaultMotion.popEnter(false)
+        }
     }
-    val popExit: ExitTransition = if (reducedMotion) {
-        ExitTransition.None
-    } else {
-        fadeOut(tween(200)) + slideOutHorizontally(tween(260, easing = EaseOutCubic)) { it / 12 }
+    val resolvePopExit: (String?, String?) -> ExitTransition = { from, to ->
+        when {
+            reducedMotion -> ExitTransition.None
+            VaultMotion.isPrimaryTab(from) && VaultMotion.isPrimaryTab(to) ->
+                VaultMotion.tabExit(from, to, false)
+            from == AppRoutes.DOCUMENT_VIEWER -> VaultMotion.viewerPopExit(false)
+            VaultMotion.classifyRoute(from) == VaultMotion.TransitionFamily.MODAL ->
+                VaultMotion.modalPopExit(false)
+            VaultMotion.classifyRoute(from) == VaultMotion.TransitionFamily.PROFILE_SWITCH ->
+                VaultMotion.profileSwitchExit(false)
+            VaultMotion.classifyRoute(from) == VaultMotion.TransitionFamily.AUTH ->
+                VaultMotion.authPopExit(false)
+            else -> VaultMotion.popExit(false)
+        }
     }
 
     val navigateToDashboardRoot: () -> Unit = {
@@ -252,11 +295,14 @@ fun AppNavigation(
 
     NavHost(
         navController = navController,
-        startDestination = AppRoutes.SPLASH
+        startDestination = AppRoutes.SPLASH,
+        enterTransition = { resolveEnter(initialState.destination.route, targetState.destination.route) },
+        exitTransition = { resolveExit(initialState.destination.route, targetState.destination.route) },
+        popEnterTransition = { resolvePopEnter(initialState.destination.route, targetState.destination.route) },
+        popExitTransition = { resolvePopExit(initialState.destination.route, targetState.destination.route) }
     ) {
         composable(
-            route = AppRoutes.SPLASH,
-            exitTransition = { if (reducedMotion) ExitTransition.None else fadeOut(tween(340)) }
+            route = AppRoutes.SPLASH
         ) {
             SplashScreen(
                 onFinished = {
@@ -279,10 +325,7 @@ fun AppNavigation(
         }
 
         composable(
-            route = AppRoutes.WELCOME,
-            enterTransition = { if (reducedMotion) EnterTransition.None else fadeIn(tween(380)) },
-            exitTransition = { forwardExit },
-            popEnterTransition = { popEnter }
+            route = AppRoutes.WELCOME
         ) {
             WelcomeScreen(
                 themeMode = themeMode,
@@ -310,10 +353,6 @@ fun AppNavigation(
         // ---- Registration Flow ----
         composable(
             route = AppRoutes.CREATE_PROFILE,
-            enterTransition = { forwardEnter },
-            exitTransition = { forwardExit },
-            popEnterTransition = { popEnter },
-            popExitTransition = { popExit }
         ) {
             CreateProfileScreen(
                 uiState = regState,
@@ -341,10 +380,6 @@ fun AppNavigation(
 
         composable(
             route = AppRoutes.SECURITY_SETUP,
-            enterTransition = { forwardEnter },
-            exitTransition = { forwardExit },
-            popEnterTransition = { popEnter },
-            popExitTransition = { popExit }
         ) {
             SecuritySetupScreen(
                 uiState = regState,
@@ -362,10 +397,6 @@ fun AppNavigation(
 
         composable(
             route = AppRoutes.SECURITY_CONFIRMATION,
-            enterTransition = { forwardEnter },
-            exitTransition = { forwardExit },
-            popEnterTransition = { popEnter },
-            popExitTransition = { popExit }
         ) {
             SecurityConfirmationScreen(
                 uiState = regState,
@@ -409,10 +440,6 @@ fun AppNavigation(
 
         composable(
             route = AppRoutes.RECOVERY_INTRO,
-            enterTransition = { forwardEnter },
-            exitTransition = { forwardExit },
-            popEnterTransition = { popEnter },
-            popExitTransition = { popExit }
         ) {
             RecoveryIntroScreen(
                 onContinueClick = {
@@ -428,10 +455,6 @@ fun AppNavigation(
 
         composable(
             route = AppRoutes.RECOVERY_KEY_SETUP,
-            enterTransition = { forwardEnter },
-            exitTransition = { forwardExit },
-            popEnterTransition = { popEnter },
-            popExitTransition = { popExit }
         ) {
             val recoveryKey = pendingRecoveryKey
             if (recoveryKey.isNullOrBlank()) {
@@ -468,10 +491,6 @@ fun AppNavigation(
 
         composable(
             route = AppRoutes.RECOVERY_KEY_ROTATION,
-            enterTransition = { forwardEnter },
-            exitTransition = { forwardExit },
-            popEnterTransition = { popEnter },
-            popExitTransition = { popExit }
         ) {
             RequireUnlockedVault(isUnlocked = effectiveUnlocked, navController = navController) {
                 val recoveryKey = pendingRecoveryKey
@@ -498,10 +517,6 @@ fun AppNavigation(
 
         composable(
             route = AppRoutes.REGISTRATION_SUCCESS,
-            enterTransition = { forwardEnter },
-            exitTransition = { forwardExit },
-            popEnterTransition = { popEnter },
-            popExitTransition = { popExit }
         ) {
             RequireUnlockedVault(isUnlocked = effectiveUnlocked, navController = navController) {
                 RegistrationSuccessScreen(
@@ -515,10 +530,6 @@ fun AppNavigation(
 
         composable(
             route = AppRoutes.FIRST_DOCUMENT_INTRO,
-            enterTransition = { forwardEnter },
-            exitTransition = { forwardExit },
-            popEnterTransition = { popEnter },
-            popExitTransition = { popExit }
         ) {
             RequireUnlockedVault(isUnlocked = effectiveUnlocked, navController = navController) {
                 FirstDocumentIntroScreen(
@@ -534,10 +545,6 @@ fun AppNavigation(
         // ---- Account Auth (Supabase Email OTP) & Recovery Flow ----
         composable(
             route = AppRoutes.REGISTER_EMAIL,
-            enterTransition = { forwardEnter },
-            exitTransition = { forwardExit },
-            popEnterTransition = { popEnter },
-            popExitTransition = { popExit }
         ) {
             LoginEmailScreen(
                 uiState = authState,
@@ -568,10 +575,6 @@ fun AppNavigation(
 
         composable(
             route = AppRoutes.LOGIN_EMAIL,
-            enterTransition = { forwardEnter },
-            exitTransition = { forwardExit },
-            popEnterTransition = { popEnter },
-            popExitTransition = { popExit }
         ) {
             LoginEmailScreen(
                 uiState = authState,
@@ -602,10 +605,6 @@ fun AppNavigation(
 
         composable(
             route = AppRoutes.OTP_VERIFICATION,
-            enterTransition = { forwardEnter },
-            exitTransition = { forwardExit },
-            popEnterTransition = { popEnter },
-            popExitTransition = { popExit }
         ) {
             OtpVerificationScreen(
                 uiState = authState,
@@ -640,10 +639,6 @@ fun AppNavigation(
 
         composable(
             route = AppRoutes.PROFILE_SELECTION,
-            enterTransition = { forwardEnter },
-            exitTransition = { forwardExit },
-            popEnterTransition = { popEnter },
-            popExitTransition = { popExit }
         ) {
             ProfileSelectionScreen(
                 profiles = profileSummaries,
@@ -689,10 +684,6 @@ fun AppNavigation(
 
         composable(
             route = AppRoutes.PROFILE_UNLOCK,
-            enterTransition = { forwardEnter },
-            exitTransition = { forwardExit },
-            popEnterTransition = { popEnter },
-            popExitTransition = { popExit }
         ) {
             val targetProfile = activeProfileSummary
             ProfileUnlockScreen(
@@ -742,10 +733,6 @@ fun AppNavigation(
 
         composable(
             route = AppRoutes.SECURITY_MIGRATION,
-            enterTransition = { forwardEnter },
-            exitTransition = { forwardExit },
-            popEnterTransition = { popEnter },
-            popExitTransition = { popExit }
         ) {
             val migrationId = vaultState.auth.pendingMigrationProfileId ?: activeProfileSummary?.profileId
             val target = profileSummaries.firstOrNull { it.profileId == migrationId }
@@ -780,10 +767,6 @@ fun AppNavigation(
 
         composable(
             route = AppRoutes.RECOVERY,
-            enterTransition = { forwardEnter },
-            exitTransition = { forwardExit },
-            popEnterTransition = { popEnter },
-            popExitTransition = { popExit }
         ) {
             val target = activeProfileSummary
             RecoveryScreen(
@@ -812,10 +795,6 @@ fun AppNavigation(
         // ---- Hard Auth-Gated Encrypted Vault Flows ----
         composable(
             route = AppRoutes.DASHBOARD,
-            enterTransition = { forwardEnter },
-            exitTransition = { forwardExit },
-            popEnterTransition = { popEnter },
-            popExitTransition = { popExit }
         ) {
             RequireUnlockedVault(isUnlocked = effectiveUnlocked, navController = navController) {
                 DashboardScreen(
@@ -862,10 +841,6 @@ fun AppNavigation(
 
         composable(
             route = AppRoutes.DOCUMENTS,
-            enterTransition = { forwardEnter },
-            exitTransition = { forwardExit },
-            popEnterTransition = { popEnter },
-            popExitTransition = { popExit }
         ) {
             RequireUnlockedVault(isUnlocked = effectiveUnlocked, navController = navController) {
                 DocumentListScreen(
@@ -893,10 +868,6 @@ fun AppNavigation(
 
         composable(
             route = AppRoutes.ADD_DOCUMENT,
-            enterTransition = { forwardEnter },
-            exitTransition = { forwardExit },
-            popEnterTransition = { popEnter },
-            popExitTransition = { popExit }
         ) {
             RequireUnlockedVault(isUnlocked = effectiveUnlocked, navController = navController) {
                 AddDocumentScreen(
@@ -929,10 +900,6 @@ fun AppNavigation(
         composable(
             route = AppRoutes.DOCUMENT_DETAILS,
             arguments = listOf(navArgument(AppRoutes.DOCUMENT_DETAILS_ARG) { type = NavType.StringType }),
-            enterTransition = { forwardEnter },
-            exitTransition = { forwardExit },
-            popEnterTransition = { popEnter },
-            popExitTransition = { popExit }
         ) { backStackEntry ->
             RequireUnlockedVault(isUnlocked = effectiveUnlocked, navController = navController) {
                 val docId = backStackEntry.arguments?.getString(AppRoutes.DOCUMENT_DETAILS_ARG).orEmpty()
@@ -969,10 +936,6 @@ fun AppNavigation(
         composable(
             route = AppRoutes.DOCUMENT_VIEWER,
             arguments = listOf(navArgument(AppRoutes.DOCUMENT_DETAILS_ARG) { type = NavType.StringType }),
-            enterTransition = { forwardEnter },
-            exitTransition = { forwardExit },
-            popEnterTransition = { popEnter },
-            popExitTransition = { popExit }
         ) { backStackEntry ->
             RequireUnlockedVault(isUnlocked = effectiveUnlocked, navController = navController) {
                 val docId = backStackEntry.arguments?.getString(AppRoutes.DOCUMENT_DETAILS_ARG).orEmpty()
@@ -986,10 +949,6 @@ fun AppNavigation(
 
         composable(
             route = AppRoutes.CREDENTIALS,
-            enterTransition = { forwardEnter },
-            exitTransition = { forwardExit },
-            popEnterTransition = { popEnter },
-            popExitTransition = { popExit }
         ) {
             RequireUnlockedVault(isUnlocked = effectiveUnlocked, navController = navController) {
                 CredentialsScreen(
@@ -1025,10 +984,6 @@ fun AppNavigation(
 
         composable(
             route = AppRoutes.ADD_CREDENTIAL,
-            enterTransition = { forwardEnter },
-            exitTransition = { forwardExit },
-            popEnterTransition = { popEnter },
-            popExitTransition = { popExit }
         ) {
             RequireUnlockedVault(isUnlocked = effectiveUnlocked, navController = navController) {
                 AddCredentialScreen(
@@ -1054,10 +1009,6 @@ fun AppNavigation(
         composable(
             route = AppRoutes.EDIT_CREDENTIAL,
             arguments = listOf(navArgument(AppRoutes.CREDENTIAL_DETAILS_ARG) { type = NavType.StringType }),
-            enterTransition = { forwardEnter },
-            exitTransition = { forwardExit },
-            popEnterTransition = { popEnter },
-            popExitTransition = { popExit }
         ) { backStackEntry ->
             RequireUnlockedVault(isUnlocked = effectiveUnlocked, navController = navController) {
                 val credId = backStackEntry.arguments?.getString(AppRoutes.CREDENTIAL_DETAILS_ARG).orEmpty()
@@ -1086,10 +1037,6 @@ fun AppNavigation(
         composable(
             route = AppRoutes.CREDENTIAL_DETAILS,
             arguments = listOf(navArgument(AppRoutes.CREDENTIAL_DETAILS_ARG) { type = NavType.StringType }),
-            enterTransition = { forwardEnter },
-            exitTransition = { forwardExit },
-            popEnterTransition = { popEnter },
-            popExitTransition = { popExit }
         ) { backStackEntry ->
             RequireUnlockedVault(isUnlocked = effectiveUnlocked, navController = navController) {
                 val credId = backStackEntry.arguments?.getString(AppRoutes.CREDENTIAL_DETAILS_ARG).orEmpty()
@@ -1111,10 +1058,6 @@ fun AppNavigation(
 
         composable(
             route = AppRoutes.PROFILE,
-            enterTransition = { forwardEnter },
-            exitTransition = { forwardExit },
-            popEnterTransition = { popEnter },
-            popExitTransition = { popExit }
         ) {
             RequireUnlockedVault(isUnlocked = effectiveUnlocked, navController = navController) {
                 ProfileScreen(
@@ -1193,10 +1136,6 @@ fun AppNavigation(
 
         composable(
             route = AppRoutes.PROFILE_MANAGEMENT,
-            enterTransition = { forwardEnter },
-            exitTransition = { forwardExit },
-            popEnterTransition = { popEnter },
-            popExitTransition = { popExit }
         ) {
             RequireUnlockedVault(isUnlocked = effectiveUnlocked, navController = navController) {
                 ProfileManagementScreen(
@@ -1248,10 +1187,6 @@ fun AppNavigation(
 
         composable(
             route = AppRoutes.ACCOUNT_SETTINGS,
-            enterTransition = { forwardEnter },
-            exitTransition = { forwardExit },
-            popEnterTransition = { popEnter },
-            popExitTransition = { popExit }
         ) {
             AccountSettingsScreen(
                 uiState = authState,
@@ -1274,10 +1209,6 @@ fun AppNavigation(
 
         composable(
             route = AppRoutes.EMAIL_CHANGE,
-            enterTransition = { forwardEnter },
-            exitTransition = { forwardExit },
-            popEnterTransition = { popEnter },
-            popExitTransition = { popExit }
         ) {
             EmailChangeScreen(
                 uiState = authState,
@@ -1298,10 +1229,6 @@ fun AppNavigation(
 
         composable(
             route = AppRoutes.EMAIL_CHANGE_OTP,
-            enterTransition = { forwardEnter },
-            exitTransition = { forwardExit },
-            popEnterTransition = { popEnter },
-            popExitTransition = { popExit }
         ) {
             EmailChangeOtpScreen(
                 uiState = authState,
@@ -1323,10 +1250,6 @@ fun AppNavigation(
 
         composable(
             route = AppRoutes.BACKUP_RECOVERY,
-            enterTransition = { forwardEnter },
-            exitTransition = { forwardExit },
-            popEnterTransition = { popEnter },
-            popExitTransition = { popExit }
         ) {
             RequireUnlockedVault(isUnlocked = effectiveUnlocked, navController = navController) {
                 LaunchedEffect(activeProfileId) {
@@ -1374,10 +1297,6 @@ fun AppNavigation(
 
         composable(
             route = AppRoutes.BACKUP_RESTORE_NEW_DEVICE,
-            enterTransition = { forwardEnter },
-            exitTransition = { forwardExit },
-            popEnterTransition = { popEnter },
-            popExitTransition = { popExit }
         ) {
             BackupAndRecoveryScreen(
                 uiState = backupState,

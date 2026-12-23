@@ -68,13 +68,18 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.example.domain.validation.PasswordStrength
+import com.example.ui.theme.VaultMotion
 import com.example.ui.theme.VaultShapes
 import com.example.ui.theme.VaultTheme
+import com.example.ui.theme.vaultErrorShake
 import com.example.viewmodel.IntegrationBanner
 import com.example.viewmodel.IntegrationBannerKind
 import kotlinx.coroutines.Dispatchers
@@ -144,6 +149,7 @@ fun VaultPinDotsField(
         visualTransformation = PasswordVisualTransformation(),
         modifier = modifier
             .fillMaxWidth()
+            .vaultErrorShake(if (isError) "pin_err_${value.length}" else null)
             .focusRequester(focusRequester)
             .let { base -> if (inputTestTag != null) base.testTag(inputTestTag) else base },
         decorationBox = { _ ->
@@ -234,7 +240,7 @@ fun VaultPasswordStrengthBar(
         targetValue = when (strength) {
             PasswordStrength.EMPTY -> VaultTheme.colors.border
             PasswordStrength.WEAK -> VaultTheme.colors.error
-            PasswordStrength.FAIR -> Color(0xFFE0B36B)
+            PasswordStrength.FAIR -> VaultTheme.colors.warning
             PasswordStrength.STRONG -> VaultTheme.colors.success
         },
         animationSpec = tween(if (reducedMotion) 0 else 240),
@@ -292,10 +298,11 @@ fun VaultIntegrationBanner(
     banner: IntegrationBanner?,
     modifier: Modifier = Modifier
 ) {
+    val reducedMotion = VaultTheme.isReducedMotion
     AnimatedVisibility(
         visible = banner != null,
-        enter = fadeIn(tween(220)) + expandVertically(tween(220)),
-        exit = fadeOut(tween(160)) + shrinkVertically(tween(160)),
+        enter = if (reducedMotion) fadeIn(tween(0)) else fadeIn(tween(VaultMotion.Standard)) + expandVertically(tween(VaultMotion.Standard)),
+        exit = if (reducedMotion) fadeOut(tween(0)) else fadeOut(tween(VaultMotion.Quick)) + shrinkVertically(tween(VaultMotion.Quick)),
         modifier = modifier
     ) {
         if (banner != null) {
@@ -313,7 +320,9 @@ fun VaultIntegrationBanner(
                 shape = VaultShapes.InputField,
                 color = tint.copy(alpha = if (VaultTheme.colors.isDark) 0.12f else 0.08f),
                 border = BorderStroke(1.dp, tint.copy(alpha = 0.28f)),
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .semantics { liveRegion = LiveRegionMode.Polite }
             ) {
                 Row(
                     modifier = Modifier

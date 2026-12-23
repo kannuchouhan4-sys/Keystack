@@ -1,6 +1,11 @@
 package com.example.ui.screens.credentials
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -62,6 +67,7 @@ import com.example.ui.components.VaultSearchBar
 import com.example.ui.components.VaultSquircleIcon
 import com.example.ui.components.VaultStorageNoticeCard
 import com.example.ui.components.VaultTopBar
+import com.example.ui.theme.VaultMotion
 import com.example.ui.theme.VaultShapes
 import com.example.ui.theme.VaultSpacing
 import com.example.ui.theme.VaultTheme
@@ -129,7 +135,12 @@ fun CredentialsScreen(
                 ) {
                     Spacer(modifier = Modifier.height(VaultSpacing.Sm))
 
-                    AnimatedVisibility(visible = savedBanner != null) {
+                    val reducedMotion = VaultTheme.isReducedMotion
+                    AnimatedVisibility(
+                        visible = savedBanner != null,
+                        enter = VaultMotion.bannerEnter(reducedMotion),
+                        exit = VaultMotion.bannerExit(reducedMotion)
+                    ) {
                         Column {
                             Surface(
                                 shape = VaultShapes.Card,
@@ -276,11 +287,20 @@ fun CredentialsScreen(
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text(
-                                        text = "${filteredCredentials.size} encrypted ${if (filteredCredentials.size == 1) "item" else "items"}",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
+                                    AnimatedContent(
+                                        targetState = filteredCredentials.size,
+                                        transitionSpec = {
+                                            fadeIn(tween(if (reducedMotion) 0 else VaultMotion.Quick)) togetherWith
+                                                fadeOut(tween(if (reducedMotion) 0 else VaultMotion.Micro))
+                                        },
+                                        label = "credentials_count"
+                                    ) { count ->
+                                        Text(
+                                            text = "$count encrypted ${if (count == 1) "item" else "items"}",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
                                     Text(
                                         text = "Recently Added",
                                         style = MaterialTheme.typography.labelSmall,
@@ -295,7 +315,8 @@ fun CredentialsScreen(
                             ) { credential ->
                                 CredentialListCard(
                                     credential = credential,
-                                    onClick = { onCredentialClick(credential.id) }
+                                    onClick = { onCredentialClick(credential.id) },
+                                    modifier = Modifier.animateItem()
                                 )
                             }
 
@@ -330,14 +351,15 @@ fun CredentialsScreen(
 @Composable
 private fun CredentialListCard(
     credential: VaultCredential,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val masked = credential.maskedPrimaryValue()
 
     VaultCard(
         onClick = onClick,
         contentPadding = PaddingValues(16.dp),
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .testTag("credential_card_${credential.id}")
     ) {

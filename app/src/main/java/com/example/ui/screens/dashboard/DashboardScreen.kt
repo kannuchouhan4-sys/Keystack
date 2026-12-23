@@ -1,8 +1,19 @@
 package com.example.ui.screens.dashboard
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -59,9 +70,12 @@ import com.example.ui.components.VaultLogo
 import com.example.ui.components.VaultProfileAvatar
 import com.example.ui.components.VaultQuickAddSheet
 import com.example.ui.components.VaultSquircleIcon
+import com.example.ui.theme.VaultEntranceSection
+import com.example.ui.theme.VaultMotion
 import com.example.ui.theme.VaultShapes
 import com.example.ui.theme.VaultSpacing
 import com.example.ui.theme.VaultTheme
+import com.example.ui.theme.vaultPressScale
 import com.example.viewmodel.RegistrationUiState
 
 /**
@@ -84,6 +98,13 @@ fun DashboardScreen(
     onProfileTabClick: () -> Unit
 ) {
     var showQuickAddSheet by rememberSaveable { mutableStateOf(false) }
+    val reducedMotion = VaultTheme.isReducedMotion
+    var contentVisible by remember { mutableStateOf(reducedMotion) }
+    LaunchedEffect(Unit) {
+        if (!reducedMotion) {
+            contentVisible = true
+        }
+    }
 
     val greeting = if (profileState.firstName.isNotBlank()) {
         "Hello, ${profileState.firstName.trim()}"
@@ -117,56 +138,64 @@ fun DashboardScreen(
                             .fillMaxWidth()
                             .widthIn(max = 1040.dp)
                     ) {
-                        DashboardHeader(
-                            greeting = greeting,
-                            initials = initials,
-                            profileState = profileState,
-                            onAvatarClick = onProfileTabClick
-                        )
+                        VaultEntranceSection(visible = contentVisible, delayMillis = 0) {
+                            DashboardHeader(
+                                greeting = greeting,
+                                initials = initials,
+                                profileState = profileState,
+                                onAvatarClick = onProfileTabClick
+                            )
+                        }
 
                         Spacer(modifier = Modifier.height(VaultSpacing.Xl))
 
-                        OverviewMetricsRow(
-                            totalDocuments = documents.size,
-                            totalCredentials = totalCredentials,
-                            activeProfiles = activeProfilesCount
-                        )
+                        VaultEntranceSection(visible = contentVisible, delayMillis = 55) {
+                            OverviewMetricsRow(
+                                totalDocuments = documents.size,
+                                totalCredentials = totalCredentials,
+                                activeProfiles = activeProfilesCount
+                            )
+                        }
 
                         Spacer(modifier = Modifier.height(VaultSpacing.Xl))
 
-                        if (isWide) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(VaultSpacing.Lg),
-                                verticalAlignment = Alignment.Top
-                            ) {
-                                DocumentsSection(
-                                    documents = documents,
-                                    onViewAllClick = onViewAllDocumentsClick,
-                                    onCategoryClick = onCategoryClick,
-                                    onAddDocumentClick = onAddDocumentClick,
-                                    onDocumentClick = onDocumentClick,
-                                    modifier = Modifier.weight(1.4f)
-                                )
-                                RecentActivitySection(
-                                    recentActivity = recentActivity,
-                                    onActivityDocumentClick = onDocumentClick,
-                                    modifier = Modifier.weight(1f)
-                                )
+                        VaultEntranceSection(visible = contentVisible, delayMillis = 110) {
+                            if (isWide) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(VaultSpacing.Lg),
+                                    verticalAlignment = Alignment.Top
+                                ) {
+                                    DocumentsSection(
+                                        documents = documents,
+                                        onViewAllClick = onViewAllDocumentsClick,
+                                        onCategoryClick = onCategoryClick,
+                                        onAddDocumentClick = onAddDocumentClick,
+                                        onDocumentClick = onDocumentClick,
+                                        modifier = Modifier.weight(1.4f)
+                                    )
+                                    RecentActivitySection(
+                                        recentActivity = recentActivity,
+                                        onActivityDocumentClick = onDocumentClick,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            } else {
+                                Column {
+                                    DocumentsSection(
+                                        documents = documents,
+                                        onViewAllClick = onViewAllDocumentsClick,
+                                        onCategoryClick = onCategoryClick,
+                                        onAddDocumentClick = onAddDocumentClick,
+                                        onDocumentClick = onDocumentClick
+                                    )
+                                    Spacer(modifier = Modifier.height(VaultSpacing.Xl))
+                                    RecentActivitySection(
+                                        recentActivity = recentActivity,
+                                        onActivityDocumentClick = onDocumentClick
+                                    )
+                                }
                             }
-                        } else {
-                            DocumentsSection(
-                                documents = documents,
-                                onViewAllClick = onViewAllDocumentsClick,
-                                onCategoryClick = onCategoryClick,
-                                onAddDocumentClick = onAddDocumentClick,
-                                onDocumentClick = onDocumentClick
-                            )
-                            Spacer(modifier = Modifier.height(VaultSpacing.Xl))
-                            RecentActivitySection(
-                                recentActivity = recentActivity,
-                                onActivityDocumentClick = onDocumentClick
-                            )
                         }
                     }
                 }
@@ -305,16 +334,30 @@ private fun OverviewMetricCard(
     value: String,
     modifier: Modifier = Modifier
 ) {
+    val reducedMotion = VaultTheme.isReducedMotion
     VaultGlassSurface(
         modifier = modifier,
         shape = VaultShapes.Card,
         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 16.dp)
     ) {
-        Text(
-            text = value,
-            style = MaterialTheme.typography.headlineMedium,
-            color = MaterialTheme.colorScheme.onSurface
-        )
+        AnimatedContent(
+            targetState = value,
+            transitionSpec = {
+                if (reducedMotion) {
+                    fadeIn(tween(0)) togetherWith fadeOut(tween(0))
+                } else {
+                    (fadeIn(tween(VaultMotion.Standard)) + slideInVertically(tween(VaultMotion.Standard)) { it / 2 }) togetherWith
+                        (fadeOut(tween(VaultMotion.Micro)) + slideOutVertically(tween(VaultMotion.Micro)) { -it / 2 })
+                }
+            },
+            label = "metric_value"
+        ) { currentValue ->
+            Text(
+                text = currentValue,
+                style = MaterialTheme.typography.headlineMedium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+        }
         Spacer(modifier = Modifier.height(6.dp))
         Text(
             text = label,
@@ -431,12 +474,15 @@ private fun CategoryShortcutPill(
     category: DocumentCategory,
     onClick: () -> Unit
 ) {
+    val interactionSource = remember { MutableInteractionSource() }
     Surface(
         onClick = onClick,
+        interactionSource = interactionSource,
         shape = VaultShapes.ButtonSmall,
         color = if (VaultTheme.colors.isDark) VaultTheme.colors.glassFill else MaterialTheme.colorScheme.surface,
         border = BorderStroke(1.dp, VaultTheme.colors.border),
         modifier = Modifier
+            .vaultPressScale(interactionSource = interactionSource, pressedScale = 0.95f)
             .clip(VaultShapes.ButtonSmall)
             .testTag("dashboard_category_${category.name.lowercase()}")
     ) {

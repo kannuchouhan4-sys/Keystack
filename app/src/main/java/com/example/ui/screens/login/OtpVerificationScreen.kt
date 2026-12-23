@@ -1,8 +1,14 @@
 package com.example.ui.screens.login
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -46,7 +52,10 @@ import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -63,8 +72,10 @@ import com.example.ui.components.VaultIntegrationBanner
 import com.example.ui.components.VaultSquircleIcon
 import com.example.ui.components.VaultTopBar
 import com.example.ui.theme.PlusJakartaSansFont
+import com.example.ui.theme.VaultMotion
 import com.example.ui.theme.VaultSpacing
 import com.example.ui.theme.VaultTheme
+import com.example.ui.theme.vaultErrorShake
 import com.example.viewmodel.AuthUiState
 
 /**
@@ -158,8 +169,11 @@ fun OtpVerificationScreen(
 
                     Spacer(modifier = Modifier.height(VaultSpacing.Xl))
 
+                    val reducedMotion = VaultTheme.isReducedMotion
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .vaultErrorShake(uiState.otpError),
                         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)
                     ) {
                         for (index in 0 until 6) {
@@ -170,21 +184,35 @@ fun OtpVerificationScreen(
                                     digit.isNotEmpty() -> MaterialTheme.colorScheme.primary
                                     else -> VaultTheme.colors.border
                                 },
-                                animationSpec = tween(if (VaultTheme.isReducedMotion) 0 else 160),
+                                animationSpec = tween(if (reducedMotion) 0 else VaultMotion.Quick),
                                 label = "otp_border_$index"
                             )
-
-                            Surface(
-                                shape = RoundedCornerShape(15.dp),
-                                color = if (digit.isNotEmpty()) {
+                            val fillColor by animateColorAsState(
+                                targetValue = if (digit.isNotEmpty()) {
                                     VaultTheme.colors.accentSoftContainer
                                 } else {
                                     MaterialTheme.colorScheme.surface
                                 },
+                                animationSpec = tween(if (reducedMotion) 0 else VaultMotion.Quick),
+                                label = "otp_fill_$index"
+                            )
+                            val boxScale by animateFloatAsState(
+                                targetValue = if (digit.isNotEmpty() && !reducedMotion) 1.03f else 1f,
+                                animationSpec = VaultMotion.pressSpring(),
+                                label = "otp_scale_$index"
+                            )
+
+                            Surface(
+                                shape = RoundedCornerShape(15.dp),
+                                color = fillColor,
                                 border = BorderStroke(if (digit.isNotEmpty()) 1.5.dp else 1.dp, borderColor),
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(58.dp)
+                                    .graphicsLayer {
+                                        scaleX = boxScale
+                                        scaleY = boxScale
+                                    }
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     BasicTextField(
@@ -275,14 +303,22 @@ fun OtpVerificationScreen(
                         )
                     }
 
-                    if (uiState.otpError != null) {
-                        Spacer(modifier = Modifier.height(VaultSpacing.Sm))
-                        Text(
-                            text = uiState.otpError,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = VaultTheme.colors.error,
-                            modifier = Modifier.testTag("otp_error_text")
-                        )
+                    AnimatedVisibility(
+                        visible = uiState.otpError != null,
+                        enter = VaultMotion.bannerEnter(reducedMotion),
+                        exit = VaultMotion.bannerExit(reducedMotion)
+                    ) {
+                        Column {
+                            Spacer(modifier = Modifier.height(VaultSpacing.Sm))
+                            Text(
+                                text = uiState.otpError.orEmpty(),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = VaultTheme.colors.error,
+                                modifier = Modifier
+                                    .testTag("otp_error_text")
+                                    .semantics { liveRegion = LiveRegionMode.Polite }
+                            )
+                        }
                     }
 
                     Spacer(modifier = Modifier.height(VaultSpacing.Lg))
@@ -315,18 +351,27 @@ fun OtpVerificationScreen(
                             enabled = uiState.resendSecondsRemaining == 0 && !uiState.otpLoading,
                             modifier = Modifier.testTag("otp_resend_button")
                         ) {
-                            Text(
-                                text = if (uiState.resendSecondsRemaining > 0) {
-                                    "Resend in ${uiState.resendSecondsRemaining}s"
-                                } else {
-                                    "Resend code"
+                            AnimatedContent(
+                                targetState = uiState.resendSecondsRemaining,
+                                transitionSpec = {
+                                    fadeIn(tween(if (reducedMotion) 0 else VaultMotion.Micro)) togetherWith
+                                        fadeOut(tween(if (reducedMotion) 0 else VaultMotion.Micro))
                                 },
-                                color = if (uiState.resendSecondsRemaining == 0 && !uiState.otpLoading) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    VaultTheme.colors.textMuted
-                                }
-                            )
+                                label = "otp_resend_countdown"
+                            ) { remaining ->
+                                Text(
+                                    text = if (remaining > 0) {
+                                        "Resend in ${remaining}s"
+                                    } else {
+                                        "Resend code"
+                                    },
+                                    color = if (remaining == 0 && !uiState.otpLoading) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        VaultTheme.colors.textMuted
+                                    }
+                                )
+                            }
                         }
                     }
 

@@ -7,6 +7,11 @@ import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
 import android.view.WindowManager
 import androidx.core.graphics.createBitmap
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -69,6 +74,7 @@ import com.example.ui.components.VaultIconButton
 import com.example.ui.components.VaultLoadingIndicator
 import com.example.ui.components.VaultSquircleIcon
 import com.example.ui.components.VaultTopBar
+import com.example.ui.theme.VaultMotion
 import com.example.ui.theme.VaultShapes
 import com.example.ui.theme.VaultSpacing
 import com.example.ui.theme.VaultTheme
@@ -162,20 +168,35 @@ fun DocumentViewerScreen(
                     .padding(horizontal = VaultSpacing.Md, vertical = VaultSpacing.Xs),
                 contentAlignment = Alignment.Center
             ) {
-                when {
-                    isLoading -> {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            VaultLoadingIndicator(size = 36.dp)
-                            Spacer(modifier = Modifier.height(VaultSpacing.Md))
-                            Text(
-                                text = "Decrypting & verifying AES-256-GCM...",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                val reducedMotion = VaultTheme.isReducedMotion
+                val viewerStage = when {
+                    isLoading -> "loading"
+                    errorMessage != null -> "error"
+                    decryptedFile != null -> "ready"
+                    else -> "empty"
+                }
+                AnimatedContent(
+                    targetState = viewerStage,
+                    transitionSpec = {
+                        fadeIn(tween(if (reducedMotion) 0 else VaultMotion.Standard)) togetherWith
+                            fadeOut(tween(if (reducedMotion) 0 else VaultMotion.Quick))
+                    },
+                    label = "viewer_stage"
+                ) { stage ->
+                    when (stage) {
+                        "loading" -> {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                VaultLoadingIndicator(size = 36.dp)
+                                Spacer(modifier = Modifier.height(VaultSpacing.Md))
+                                Text(
+                                    text = "Decrypting & verifying AES-256-GCM...",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
-                    }
 
-                    errorMessage != null -> {
+                        "error" -> {
                         Column(
                             modifier = Modifier
                                 .widthIn(max = 380.dp)
@@ -210,8 +231,8 @@ fun DocumentViewerScreen(
                         }
                     }
 
-                    decryptedFile != null -> {
-                        val file = decryptedFile!!
+                        "ready" -> {
+                            val file = decryptedFile ?: return@AnimatedContent
                         if (file.mimeType.equals("application/pdf", ignoreCase = true)) {
                             PdfDocumentViewerContent(file = file.file)
                         } else if (file.mimeType.startsWith("image/", ignoreCase = true)) {
@@ -224,6 +245,8 @@ fun DocumentViewerScreen(
                                 textAlign = TextAlign.Center
                             )
                         }
+                        }
+                        else -> Unit
                     }
                 }
             }

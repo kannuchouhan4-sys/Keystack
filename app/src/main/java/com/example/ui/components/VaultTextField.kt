@@ -35,12 +35,16 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.ui.theme.VaultMotion
 import com.example.ui.theme.VaultShapes
-import com.example.ui.theme.VaultSpacing
 import com.example.ui.theme.VaultTheme
+import com.example.ui.theme.VaultSpacing
 
 /**
  * Refined Midnight Luxe input field with 17dp squircle corners, optional prefix/trailing slots,
@@ -178,16 +182,25 @@ fun VaultTextField(
                 }
             }
         }
+        val reducedMotion = VaultTheme.isReducedMotion
         AnimatedVisibility(
             visible = errorText != null || supportingText != null,
-            enter = fadeIn(tween(160)),
-            exit = fadeOut(tween(140))
+            enter = fadeIn(tween(if (reducedMotion) 0 else VaultMotion.Quick)),
+            exit = fadeOut(tween(if (reducedMotion) 0 else VaultMotion.Micro))
         ) {
             Text(
                 text = errorText ?: supportingText.orEmpty(),
                 style = MaterialTheme.typography.bodySmall,
                 color = if (errorText != null) VaultTheme.colors.error else VaultTheme.colors.textMuted,
-                modifier = Modifier.padding(start = 6.dp, top = 6.dp)
+                modifier = Modifier
+                    .padding(start = 6.dp, top = 6.dp)
+                    .then(
+                        if (errorText != null) {
+                            Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+                        } else {
+                            Modifier
+                        }
+                    )
             )
         }
     }

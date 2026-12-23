@@ -1,8 +1,17 @@
 package com.example.ui.components
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.runtime.remember
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -44,9 +53,11 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.ui.theme.AppThemeMode
+import com.example.ui.theme.VaultMotion
 import com.example.ui.theme.VaultShapes
 import com.example.ui.theme.VaultSpacing
 import com.example.ui.theme.VaultTheme
+import com.example.ui.theme.vaultPressScale
 
 /**
  * Minimal top bar with accessible back action and optional trailing control.
@@ -80,14 +91,27 @@ fun VaultTopBar(
                 .padding(horizontal = VaultSpacing.Sm),
             contentAlignment = Alignment.Center
         ) {
-            if (!title.isNullOrBlank()) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onBackground,
-                    maxLines = 1,
-                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
-                )
+            val reducedMotion = VaultTheme.isReducedMotion
+            AnimatedContent(
+                targetState = title.orEmpty(),
+                transitionSpec = {
+                    if (reducedMotion) {
+                        fadeIn(tween(0)) togetherWith fadeOut(tween(0))
+                    } else {
+                        fadeIn(tween(VaultMotion.Quick)) togetherWith fadeOut(tween(VaultMotion.Micro))
+                    }
+                },
+                label = "topbar_title"
+            ) { currentTitle ->
+                if (currentTitle.isNotBlank()) {
+                    Text(
+                        text = currentTitle,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onBackground,
+                        maxLines = 1,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                    )
+                }
             }
         }
 
@@ -251,14 +275,16 @@ private fun ThemeOptionRow(
     selected: Boolean,
     onClick: () -> Unit
 ) {
+    val reducedMotion = VaultTheme.isReducedMotion
+    val interactionSource = remember { MutableInteractionSource() }
     val borderColor by animateColorAsState(
         targetValue = if (selected) MaterialTheme.colorScheme.primary else VaultTheme.colors.border,
-        animationSpec = tween(if (VaultTheme.isReducedMotion) 0 else 180),
+        animationSpec = tween(if (reducedMotion) 0 else VaultMotion.Quick),
         label = "theme_option_border"
     )
     val bgColor by animateColorAsState(
         targetValue = if (selected) VaultTheme.colors.accentSoftContainer else Color.Transparent,
-        animationSpec = tween(if (VaultTheme.isReducedMotion) 0 else 180),
+        animationSpec = tween(if (reducedMotion) 0 else VaultMotion.Quick),
         label = "theme_option_bg"
     )
 
@@ -268,8 +294,13 @@ private fun ThemeOptionRow(
         border = BorderStroke(if (selected) 1.5.dp else 1.dp, borderColor),
         modifier = Modifier
             .fillMaxWidth()
+            .vaultPressScale(interactionSource = interactionSource, pressedScale = 0.985f)
             .clip(VaultShapes.Card)
-            .clickable(onClick = onClick)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = androidx.compose.foundation.LocalIndication.current,
+                onClick = onClick
+            )
     ) {
         Row(
             modifier = Modifier
@@ -297,7 +328,11 @@ private fun ThemeOptionRow(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-            if (selected) {
+            AnimatedVisibility(
+                visible = selected,
+                enter = if (reducedMotion) fadeIn(tween(0)) else fadeIn(tween(VaultMotion.Quick)) + scaleIn(tween(VaultMotion.Quick), initialScale = 0.7f),
+                exit = if (reducedMotion) fadeOut(tween(0)) else fadeOut(tween(VaultMotion.Micro)) + scaleOut(tween(VaultMotion.Micro), targetScale = 0.7f)
+            ) {
                 Box(
                     modifier = Modifier
                         .size(26.dp)

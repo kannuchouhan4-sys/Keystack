@@ -1,11 +1,13 @@
 package com.example.ui.components
 
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
@@ -25,20 +27,21 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.example.ui.theme.VaultMotion
 import com.example.ui.theme.VaultShapes
 import com.example.ui.theme.VaultTheme
+import com.example.ui.theme.vaultPressScale
 
 /**
- * Primary filled Midnight Luxe button with squircle corners and gentle press feedback.
+ * Primary filled Midnight Luxe button with squircle corners, GPU press-scale feedback,
+ * and smooth loading ↔ label crossfade.
  */
 @Composable
 fun VaultButton(
@@ -52,12 +55,7 @@ fun VaultButton(
     height: Dp = 54.dp
 ) {
     val interactionSource = remember { MutableInteractionSource() }
-    val pressed by interactionSource.collectIsPressedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (pressed && !VaultTheme.isReducedMotion) 0.98f else 1f,
-        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-        label = "vault_button_scale"
-    )
+    val reducedMotion = VaultTheme.isReducedMotion
 
     Button(
         onClick = { if (!loading) onClick() },
@@ -78,34 +76,53 @@ fun VaultButton(
         modifier = modifier
             .fillMaxWidth()
             .height(height)
-            .scale(scale)
+            .vaultPressScale(
+                interactionSource = interactionSource,
+                pressedScale = 0.975f,
+                enabled = enabled && !loading
+            )
     ) {
-        if (loading) {
-            VaultLoadingIndicator(size = 20.dp, color = MaterialTheme.colorScheme.onPrimary)
-        } else {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.Center
-            ) {
-                if (leadingIcon != null) {
-                    Icon(
-                        imageVector = leadingIcon,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
+        AnimatedContent(
+            targetState = loading,
+            transitionSpec = {
+                if (reducedMotion) {
+                    fadeIn(tween(0)) togetherWith fadeOut(tween(0))
+                } else {
+                    (fadeIn(tween(VaultMotion.Quick)) + scaleIn(tween(VaultMotion.Quick), initialScale = 0.88f)) togetherWith
+                        fadeOut(tween(VaultMotion.Micro))
                 }
-                Text(
-                    text = text,
-                    style = MaterialTheme.typography.labelLarge
-                )
-                if (showArrow) {
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
+            },
+            label = "vault_button_state"
+        ) { isLoading ->
+            if (isLoading) {
+                Box(contentAlignment = Alignment.Center) {
+                    VaultLoadingIndicator(size = 20.dp, color = MaterialTheme.colorScheme.onPrimary)
+                }
+            } else {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    if (leadingIcon != null) {
+                        Icon(
+                            imageVector = leadingIcon,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                    }
+                    Text(
+                        text = text,
+                        style = MaterialTheme.typography.labelLarge
                     )
+                    if (showArrow) {
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
                 }
             }
         }
@@ -113,7 +130,7 @@ fun VaultButton(
 }
 
 /**
- * Secondary translucent/elevated outlined button with refined hairline border.
+ * Secondary translucent/elevated outlined button with refined hairline border and GPU press scale.
  */
 @Composable
 fun VaultOutlinedButton(
@@ -125,12 +142,6 @@ fun VaultOutlinedButton(
     height: Dp = 54.dp
 ) {
     val interactionSource = remember { MutableInteractionSource() }
-    val pressed by interactionSource.collectIsPressedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (pressed && !VaultTheme.isReducedMotion) 0.98f else 1f,
-        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-        label = "vault_outlined_scale"
-    )
 
     OutlinedButton(
         onClick = onClick,
@@ -153,7 +164,11 @@ fun VaultOutlinedButton(
         modifier = modifier
             .fillMaxWidth()
             .height(height)
-            .scale(scale)
+            .vaultPressScale(
+                interactionSource = interactionSource,
+                pressedScale = 0.975f,
+                enabled = enabled
+            )
     ) {
         if (leadingIcon != null) {
             Icon(
@@ -171,7 +186,7 @@ fun VaultOutlinedButton(
 }
 
 /**
- * Accessible 48dp squircle icon button with subtle translucent glass surface.
+ * Accessible 48dp squircle icon button with subtle translucent glass surface and GPU press scale.
  */
 @Composable
 fun VaultIconButton(
@@ -184,12 +199,6 @@ fun VaultIconButton(
     borderColor: Color = VaultTheme.colors.border.copy(alpha = 0.75f)
 ) {
     val interactionSource = remember { MutableInteractionSource() }
-    val pressed by interactionSource.collectIsPressedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (pressed && !VaultTheme.isReducedMotion) 0.94f else 1f,
-        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-        label = "vault_icon_btn_scale"
-    )
 
     Surface(
         onClick = onClick,
@@ -199,7 +208,10 @@ fun VaultIconButton(
         border = BorderStroke(1.dp, borderColor),
         modifier = modifier
             .size(48.dp)
-            .scale(scale)
+            .vaultPressScale(
+                interactionSource = interactionSource,
+                pressedScale = 0.92f
+            )
     ) {
         Box(contentAlignment = Alignment.Center) {
             Icon(

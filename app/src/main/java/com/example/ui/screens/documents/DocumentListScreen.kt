@@ -1,5 +1,6 @@
 package com.example.ui.screens.documents
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -57,6 +58,7 @@ import com.example.ui.components.VaultIconButton
 import com.example.ui.components.VaultSearchBar
 import com.example.ui.components.VaultSquircleIcon
 import com.example.ui.components.VaultTopBar
+import com.example.ui.theme.VaultMotion
 import com.example.ui.theme.VaultShapes
 import com.example.ui.theme.VaultSpacing
 import com.example.ui.theme.VaultTheme
@@ -131,29 +133,36 @@ fun DocumentListScreen(
                     .widthIn(max = 820.dp)
                     .weight(1f)
             ) {
-                if (savedBanner != null) {
-                    Spacer(modifier = Modifier.height(VaultSpacing.Xs))
-                    Surface(
-                        shape = VaultShapes.Card,
-                        color = VaultTheme.colors.success.copy(alpha = 0.14f),
-                        border = BorderStroke(1.dp, VaultTheme.colors.success.copy(alpha = 0.4f)),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
+                val reducedMotion = VaultTheme.isReducedMotion
+                AnimatedVisibility(
+                    visible = savedBanner != null,
+                    enter = VaultMotion.bannerEnter(reducedMotion),
+                    exit = VaultMotion.bannerExit(reducedMotion)
+                ) {
+                    Column {
+                        Spacer(modifier = Modifier.height(VaultSpacing.Xs))
+                        Surface(
+                            shape = VaultShapes.Card,
+                            color = VaultTheme.colors.success.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, VaultTheme.colors.success.copy(alpha = 0.4f)),
+                            modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text(
-                                text = savedBanner,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.weight(1f)
-                            )
-                            TextButton(onClick = onDismissSavedBanner) {
-                                Text("OK", style = MaterialTheme.typography.labelMedium)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = savedBanner.orEmpty(),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(onClick = onDismissSavedBanner) {
+                                    Text("OK", style = MaterialTheme.typography.labelMedium)
+                                }
                             }
                         }
                     }
@@ -270,7 +279,8 @@ fun DocumentListScreen(
                         items(filteredDocuments, key = { it.id }) { doc ->
                             DocumentListItemCard(
                                 document = doc,
-                                onClick = { onDocumentClick(doc.id) }
+                                onClick = { onDocumentClick(doc.id) },
+                                modifier = Modifier.animateItem()
                             )
                         }
                     }
@@ -311,7 +321,8 @@ fun DocumentListScreen(
 @Composable
 private fun DocumentListItemCard(
     document: VaultDocument,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val masked = document.maskedDocumentNumber()
     val fileBadge = document.attachment?.fileTypeBadge() ?: "FILE"
@@ -322,7 +333,7 @@ private fun DocumentListItemCard(
     VaultCard(
         onClick = onClick,
         contentPadding = PaddingValues(16.dp),
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .testTag("doc_item_${document.id}")
     ) {

@@ -54,6 +54,7 @@ import com.example.ui.components.VaultHeroIllustration
 import com.example.ui.components.VaultIconButton
 import com.example.ui.components.VaultOutlinedButton
 import com.example.ui.theme.AppThemeMode
+import com.example.ui.theme.VaultMotion
 import com.example.ui.theme.VaultSpacing
 import com.example.ui.theme.VaultTheme
 
@@ -128,8 +129,8 @@ fun WelcomeScreen(
                     ) {
                         androidx.compose.animation.AnimatedVisibility(
                             visible = contentVisible,
-                            enter = fadeIn(tween(if (reducedMotion) 0 else 480)) +
-                                slideInVertically(tween(if (reducedMotion) 0 else 520, easing = EaseOutCubic)) { it / 16 }
+                            enter = fadeIn(tween(if (reducedMotion) 0 else VaultMotion.NavEnter, easing = VaultMotion.EmphasizedDecel)) +
+                                slideInVertically(tween(if (reducedMotion) 0 else VaultMotion.NavEnter + 60, easing = VaultMotion.EmphasizedDecel)) { it / 16 }
                         ) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -230,8 +231,8 @@ fun WelcomeScreen(
 
                     AnimatedVisibility(
                         visible = contentVisible,
-                        enter = fadeIn(tween(if (reducedMotion) 0 else 440)) +
-                            slideInVertically(tween(if (reducedMotion) 0 else 480, easing = EaseOutCubic)) { it / 14 }
+                        enter = fadeIn(tween(if (reducedMotion) 0 else VaultMotion.NavEnter, easing = VaultMotion.EmphasizedDecel)) +
+                            slideInVertically(tween(if (reducedMotion) 0 else VaultMotion.NavEnter + 40, easing = VaultMotion.EmphasizedDecel)) { it / 14 }
                     ) {
                         Column(
                             modifier = Modifier
