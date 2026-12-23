@@ -86,6 +86,8 @@ fun VaultFirstDocIllustration(
     val secondary = VaultTheme.colors.secondaryAccent
     val surface = MaterialTheme.colorScheme.surface
     val surfaceElevated = VaultTheme.colors.surfaceElevated
+    val surfaceContainerHigh = MaterialTheme.colorScheme.surfaceContainerHigh
+    val surfaceContainerHighest = MaterialTheme.colorScheme.surfaceContainerHighest
     val border = VaultTheme.colors.border
     val isDark = VaultTheme.colors.isDark
     val glowPrimary = VaultTheme.colors.glowPrimary
@@ -126,7 +128,7 @@ fun VaultFirstDocIllustration(
 
             // Back vault shell
             drawRoundRect(
-                color = if (isDark) surface else Color(0xFFECEFF7),
+                color = if (isDark) surface else surfaceContainerHigh,
                 topLeft = Offset(cx - 86f, cy - 58f),
                 size = Size(172f, 128f),
                 cornerRadius = CornerRadius(24f, 24f)
@@ -203,7 +205,7 @@ fun VaultFirstDocIllustration(
                 brush = Brush.verticalGradient(
                     colors = listOf(
                         surfaceElevated,
-                        if (isDark) Color(0xFF1E2D46) else Color(0xFFFFFFFF)
+                        if (isDark) surfaceContainerHighest else surface
                     )
                 ),
                 topLeft = Offset(cx - 44f, cy - 92f),

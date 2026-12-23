@@ -7,7 +7,6 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyInfo
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
-import android.security.keystore.StrongBoxUnavailableException
 import java.security.KeyStore
 import java.security.SecureRandom
 import javax.crypto.AEADBadTagException
@@ -125,10 +124,15 @@ class AndroidKeystorePinKeyCipher(
 
             keyGenerator.init(builder.build())
             keyGenerator.generateKey()
-        } catch (_: StrongBoxUnavailableException) {
-            generateKey(alias, preferStrongBox = false)
         } catch (e: Exception) {
-            throw PinHardwareUnavailableException("Unable to create device-bound Keystore key.", e)
+            if (preferStrongBox &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                e.javaClass.name == "android.security.keystore.StrongBoxUnavailableException"
+            ) {
+                generateKey(alias, preferStrongBox = false)
+            } else {
+                throw PinHardwareUnavailableException("Unable to create device-bound Keystore key.", e)
+            }
         }
     }
 

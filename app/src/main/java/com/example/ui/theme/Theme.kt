@@ -1,6 +1,9 @@
 package com.example.ui.theme
 
 import android.app.Activity
+import android.database.ContentObserver
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
@@ -11,9 +14,13 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -104,20 +111,36 @@ object VaultTheme {
 
 @Composable
 private fun animateVaultColorScheme(target: ColorScheme, reducedMotion: Boolean): ColorScheme {
-    val spec = tween<Color>(durationMillis = if (reducedMotion) 0 else VaultMotion.ThemeSwitch)
+    val spec = tween<Color>(
+        durationMillis = if (reducedMotion) 0 else VaultMotion.ThemeSwitch,
+        easing = VaultMotion.EmphasizedDecel
+    )
     return target.copy(
         primary = animateColorAsState(target.primary, spec, label = "primary").value,
         onPrimary = animateColorAsState(target.onPrimary, spec, label = "onPrimary").value,
+        primaryContainer = animateColorAsState(target.primaryContainer, spec, label = "primaryContainer").value,
+        onPrimaryContainer = animateColorAsState(target.onPrimaryContainer, spec, label = "onPrimaryContainer").value,
         secondary = animateColorAsState(target.secondary, spec, label = "secondary").value,
+        onSecondary = animateColorAsState(target.onSecondary, spec, label = "onSecondary").value,
+        secondaryContainer = animateColorAsState(target.secondaryContainer, spec, label = "secondaryContainer").value,
+        onSecondaryContainer = animateColorAsState(target.onSecondaryContainer, spec, label = "onSecondaryContainer").value,
         background = animateColorAsState(target.background, spec, label = "background").value,
         onBackground = animateColorAsState(target.onBackground, spec, label = "onBackground").value,
         surface = animateColorAsState(target.surface, spec, label = "surface").value,
         onSurface = animateColorAsState(target.onSurface, spec, label = "onSurface").value,
         surfaceVariant = animateColorAsState(target.surfaceVariant, spec, label = "surfaceVariant").value,
         onSurfaceVariant = animateColorAsState(target.onSurfaceVariant, spec, label = "onSurfaceVariant").value,
+        surfaceContainerLowest = animateColorAsState(target.surfaceContainerLowest, spec, label = "surfaceContainerLowest").value,
+        surfaceContainerLow = animateColorAsState(target.surfaceContainerLow, spec, label = "surfaceContainerLow").value,
+        surfaceContainer = animateColorAsState(target.surfaceContainer, spec, label = "surfaceContainer").value,
+        surfaceContainerHigh = animateColorAsState(target.surfaceContainerHigh, spec, label = "surfaceContainerHigh").value,
+        surfaceContainerHighest = animateColorAsState(target.surfaceContainerHighest, spec, label = "surfaceContainerHighest").value,
         outline = animateColorAsState(target.outline, spec, label = "outline").value,
         outlineVariant = animateColorAsState(target.outlineVariant, spec, label = "outlineVariant").value,
-        error = animateColorAsState(target.error, spec, label = "error").value
+        error = animateColorAsState(target.error, spec, label = "error").value,
+        onError = animateColorAsState(target.onError, spec, label = "onError").value,
+        errorContainer = animateColorAsState(target.errorContainer, spec, label = "errorContainer").value,
+        onErrorContainer = animateColorAsState(target.onErrorContainer, spec, label = "onErrorContainer").value
     )
 }
 
@@ -134,16 +157,29 @@ fun KeyStackTheme(
     }
 
     val context = LocalContext.current
-    val reducedMotion = remember(context) {
-        try {
-            val scale = Settings.Global.getFloat(
-                context.contentResolver,
-                Settings.Global.ANIMATOR_DURATION_SCALE,
-                1f
-            )
-            scale == 0f
-        } catch (_: Exception) {
-            false
+    fun readReducedMotion(): Boolean = try {
+        val scale = Settings.Global.getFloat(
+            context.contentResolver,
+            Settings.Global.ANIMATOR_DURATION_SCALE,
+            1f
+        )
+        scale == 0f
+    } catch (_: Exception) {
+        false
+    }
+
+    var reducedMotion by remember(context) { mutableStateOf(readReducedMotion()) }
+    DisposableEffect(context) {
+        val resolver = context.contentResolver
+        val uri = Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE)
+        val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) {
+                reducedMotion = readReducedMotion()
+            }
+        }
+        runCatching { resolver.registerContentObserver(uri, false, observer) }
+        onDispose {
+            runCatching { resolver.unregisterContentObserver(observer) }
         }
     }
 
@@ -160,7 +196,10 @@ fun KeyStackTheme(
     val targetScheme = if (useDark) MidnightLuxeColorScheme else SoftLuxeColorScheme
     val animatedScheme = animateVaultColorScheme(targetScheme, reducedMotion)
     val baseExtended = if (useDark) DarkVaultExtendedColors else LightVaultExtendedColors
-    val spec = tween<Color>(durationMillis = if (reducedMotion) 0 else VaultMotion.ThemeSwitch)
+    val spec = tween<Color>(
+        durationMillis = if (reducedMotion) 0 else VaultMotion.ThemeSwitch,
+        easing = VaultMotion.EmphasizedDecel
+    )
     val animatedExtended = baseExtended.copy(
         backgroundSecondary = animateColorAsState(baseExtended.backgroundSecondary, spec, label = "bgSec").value,
         surfaceElevated = animateColorAsState(baseExtended.surfaceElevated, spec, label = "surfElev").value,
@@ -176,7 +215,8 @@ fun KeyStackTheme(
         glassBorder = animateColorAsState(baseExtended.glassBorder, spec, label = "glassBorder").value,
         glowPrimary = animateColorAsState(baseExtended.glowPrimary, spec, label = "glowPrimary").value,
         glowSecondary = animateColorAsState(baseExtended.glowSecondary, spec, label = "glowSecondary").value,
-        accentSoftContainer = animateColorAsState(baseExtended.accentSoftContainer, spec, label = "accentSoft").value
+        accentSoftContainer = animateColorAsState(baseExtended.accentSoftContainer, spec, label = "accentSoft").value,
+        viewerBackdrop = animateColorAsState(baseExtended.viewerBackdrop, spec, label = "viewerBackdrop").value
     )
 
     CompositionLocalProvider(

@@ -283,6 +283,7 @@ class KeystoreEncryptedSessionStore(
             }
         }
 
+        @androidx.annotation.RequiresApi(Build.VERSION_CODES.O)
         internal fun moveAtomicallyApi26Plus(
             source: File,
             target: File,

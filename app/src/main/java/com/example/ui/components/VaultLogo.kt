@@ -46,7 +46,7 @@ fun VaultLogo(
     val borderColor = if (isDark) {
         Color.White.copy(alpha = 0.14f)
     } else {
-        Color(0xFF192235).copy(alpha = 0.12f)
+        MaterialTheme.colorScheme.onBackground.copy(alpha = 0.12f)
     }
 
     Box(

@@ -11,6 +11,7 @@ import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.edit
 import com.example.MainActivity
 import com.example.R
 
@@ -148,9 +149,20 @@ class AndroidBackupNotifier(
             )
             .build()
 
-        runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(
+                appContext,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+
+        try {
             NotificationManagerCompat.from(appContext).notify(notificationIdFor(profileId), notification)
-            throttlePrefs.edit().putLong(key, now).apply()
+            throttlePrefs.edit { putLong(key, now) }
+        } catch (_: SecurityException) {
+            // Permission revoked concurrently between check and notify; fail safely without crashing.
         }
     }
 

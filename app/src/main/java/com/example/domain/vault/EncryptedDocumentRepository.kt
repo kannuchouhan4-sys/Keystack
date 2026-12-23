@@ -1735,6 +1735,7 @@ class EncryptedDocumentRepository(
             }
         }
 
+        @androidx.annotation.RequiresApi(android.os.Build.VERSION_CODES.O)
         internal fun moveJournalAtomicallyApi26Plus(
             source: File,
             target: File,

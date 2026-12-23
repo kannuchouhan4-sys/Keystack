@@ -58,7 +58,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -315,7 +314,7 @@ private fun ImageDocumentViewerContent(file: File) {
                 .weight(1f)
                 .fillMaxWidth()
                 .clip(VaultShapes.Card)
-                .background(if (VaultTheme.colors.isDark) Color(0xFF060A14) else Color(0xFFEAEEF6))
+                .background(VaultTheme.colors.viewerBackdrop)
                 .pointerInput(Unit) {
                     detectTapGestures(onDoubleTap = {
                         if (scale > 1.2f) {
@@ -430,7 +429,7 @@ private fun PdfDocumentViewerContent(file: File) {
                 .weight(1f)
                 .fillMaxWidth()
                 .clip(VaultShapes.Card)
-                .background(if (VaultTheme.colors.isDark) Color(0xFF060A14) else Color(0xFFEAEEF6))
+                .background(VaultTheme.colors.viewerBackdrop)
                 .pointerInput(Unit) {
                     detectTapGestures(onDoubleTap = {
                         if (scale > 1.2f) {

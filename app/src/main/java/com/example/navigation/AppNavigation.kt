@@ -16,6 +16,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -150,7 +151,14 @@ fun AppNavigation(
             }
         }
         val filter = IntentFilter(Intent.ACTION_SCREEN_OFF)
-        runCatching { context.applicationContext.registerReceiver(receiver, filter) }
+        runCatching {
+            ContextCompat.registerReceiver(
+                context.applicationContext,
+                receiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+        }
         onDispose {
             runCatching { context.applicationContext.unregisterReceiver(receiver) }
         }

@@ -89,6 +89,8 @@ val KeyStackTypography = Typography(
     displayLarge = VaultTypographyScale.Display,
     headlineLarge = VaultTypographyScale.MainHeading,
     headlineMedium = VaultTypographyScale.SectionHeading,
+    headlineSmall = VaultTypographyScale.SectionHeading,
+    titleLarge = VaultTypographyScale.SectionHeading.copy(fontSize = 19.sp, lineHeight = 25.sp),
     titleMedium = VaultTypographyScale.Title,
     titleSmall = VaultTypographyScale.ButtonLabel,
     bodyLarge = VaultTypographyScale.Body,

@@ -24,6 +24,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        openBackupRequested = savedInstanceState?.getBoolean(KEY_OPEN_BACKUP_REQUESTED, false) == true
         handleBackupNavigationIntent(intent)
         cleanupSecureViewerCache()
         enableEdgeToEdge()
@@ -38,6 +39,11 @@ class MainActivity : FragmentActivity() {
                 )
             }
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(KEY_OPEN_BACKUP_REQUESTED, openBackupRequested)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -64,5 +70,9 @@ class MainActivity : FragmentActivity() {
                 .listFiles()
                 ?.forEach { it.delete() }
         }
+    }
+
+    companion object {
+        private const val KEY_OPEN_BACKUP_REQUESTED = "keystack_open_backup_requested"
     }
 }

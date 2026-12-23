@@ -41,20 +41,20 @@ import com.example.navigation.AppRoutes
  * - Never blocks security gating, encryption, decryption, or back navigation.
  */
 object VaultMotion {
-    const val Micro = 120
-    const val Quick = 160
-    const val Standard = 240
-    const val ThemeSwitch = 240
-    const val NavEnter = 320
-    const val NavExit = 240
-    const val TabDuration = 260
-    const val ModalEnter = 300
-    const val ModalExit = 220
-    const val ViewerEnter = 280
-    const val ViewerExit = 220
-    const val SplashExit = 320
+    const val Micro = 160
+    const val Quick = 220
+    const val Standard = 320
+    const val ThemeSwitch = 380
+    const val NavEnter = 480
+    const val NavExit = 380
+    const val TabDuration = 400
+    const val ModalEnter = 460
+    const val ModalExit = 360
+    const val ViewerEnter = 440
+    const val ViewerExit = 350
+    const val SplashExit = 500
 
-    val EmphasizedDecel = CubicBezierEasing(0.05f, 0.7f, 0.1f, 1.0f)
+    val EmphasizedDecel = CubicBezierEasing(0.22f, 0.61f, 0.36f, 1.0f)
     val StandardEase = FastOutSlowInEasing
     val GentleOut = EaseOutCubic
 
@@ -336,7 +336,7 @@ object VaultMotion {
     }
 
     fun pressSpring() = spring<Float>(
-        dampingRatio = 0.72f,
+        dampingRatio = 0.90f,
         stiffness = Spring.StiffnessMediumLow
     )
 }

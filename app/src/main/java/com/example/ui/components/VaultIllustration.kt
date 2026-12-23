@@ -231,7 +231,7 @@ fun VaultHeroIllustration(
                     Spacer(modifier = Modifier.height(10.dp))
                     Surface(
                         shape = VaultShapes.Card,
-                        color = if (isDark) Color(0xFF101827).copy(alpha = 0.85f) else Color.White,
+                        color = if (isDark) VaultTheme.colors.backgroundSecondary.copy(alpha = 0.85f) else MaterialTheme.colorScheme.surface,
                         border = BorderStroke(1.dp, VaultTheme.colors.border),
                         modifier = Modifier.size(66.dp)
                     ) {
@@ -239,7 +239,7 @@ fun VaultHeroIllustration(
                             Icon(
                                 imageVector = Icons.Outlined.Description,
                                 contentDescription = null,
-                                tint = if (isDark) Color(0xFFF4F5FC) else Color(0xFF192235),
+                                tint = MaterialTheme.colorScheme.onBackground,
                                 modifier = Modifier.size(30.dp)
                             )
                         }
@@ -260,7 +260,7 @@ fun VaultHeroIllustration(
                             .clip(CircleShape)
                             .background(
                                 if (isDark) Color.White.copy(alpha = 0.18f)
-                                else Color(0xFF192235).copy(alpha = 0.14f)
+                                else MaterialTheme.colorScheme.onBackground.copy(alpha = 0.14f)
                             )
                     )
                     Row(
@@ -297,10 +297,10 @@ private fun FloatingMiniDocumentCard(
 ) {
     Surface(
         shape = RoundedCornerShape(18.dp),
-        color = if (isDark) Color(0xCC151F30) else Color(0xE8FFFFFF),
+        color = VaultTheme.colors.glassFillElevated,
         border = BorderStroke(
             width = 1.dp,
-            color = if (isDark) VaultTheme.colors.border else Color(0xFFE6E9F0)
+            color = VaultTheme.colors.border
         ),
         modifier = modifier
             .size(width = 96.dp, height = 118.dp)
@@ -339,7 +339,7 @@ private fun FloatingMiniDocumentCard(
                         .clip(CircleShape)
                         .background(
                             if (isDark) Color.White.copy(alpha = 0.16f)
-                            else Color(0xFF192235).copy(alpha = 0.14f)
+                            else MaterialTheme.colorScheme.onBackground.copy(alpha = 0.14f)
                         )
                 )
                 Box(
