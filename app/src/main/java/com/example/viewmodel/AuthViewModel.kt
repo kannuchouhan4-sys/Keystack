@@ -8,9 +8,11 @@ import com.example.auth.AccountSessionState
 import com.example.auth.AppAuthContainer
 import com.example.auth.AuthAccountUser
 import com.example.auth.AuthErrorKind
+import com.example.auth.AuthMessages
 import com.example.auth.AuthOtpMode
 import com.example.auth.AuthRepository
 import com.example.auth.AuthResult
+import com.example.auth.OtpDeliveryState
 import com.example.auth.SessionRestoreResult
 import com.example.auth.SupabaseAuthConfig
 import com.example.domain.validation.FormValidators
@@ -42,6 +44,7 @@ data class AuthUiState(
     val otpBanner: IntegrationBanner? = null,
     val resendSecondsRemaining: Int = 0,
     val otpExpiryMinutesHint: Int = 10,
+    val otpDeliveryState: OtpDeliveryState = OtpDeliveryState.Idle,
 
     val signOutLoading: Boolean = false,
     val networkNotice: String? = null,
@@ -58,7 +61,8 @@ data class AuthUiState(
     val emailChangeOtpError: String? = null,
     val emailChangeOtpLoading: Boolean = false,
     val emailChangeOtpBanner: IntegrationBanner? = null,
-    val emailChangeResendSeconds: Int = 0
+    val emailChangeResendSeconds: Int = 0,
+    val emailChangeDeliveryState: OtpDeliveryState = OtpDeliveryState.Idle
 ) {
     val authenticatedUser: AuthAccountUser?
         get() = (sessionState as? AccountSessionState.Authenticated)?.user
@@ -68,6 +72,14 @@ data class AuthUiState(
 
     val isSessionOffline: Boolean
         get() = (sessionState as? AccountSessionState.Authenticated)?.isOffline == true
+
+    val isOtpDeliveryUncertain: Boolean
+        get() = otpDeliveryState is OtpDeliveryState.DeliveryUncertain ||
+            (otpDeliveryState as? OtpDeliveryState.VerificationFailed)?.wasDeliveryUncertain == true
+
+    val isEmailChangeDeliveryUncertain: Boolean
+        get() = emailChangeDeliveryState is OtpDeliveryState.DeliveryUncertain ||
+            (emailChangeDeliveryState as? OtpDeliveryState.VerificationFailed)?.wasDeliveryUncertain == true
 }
 
 /**
@@ -111,6 +123,7 @@ class AuthViewModel(
                 otpBanner = null,
                 otpLoading = false,
                 resendSecondsRemaining = 0,
+                otpDeliveryState = OtpDeliveryState.Idle,
                 termsAccepted = if (mode == AuthOtpMode.LOGIN) true else it.termsAccepted
             )
         }
@@ -118,11 +131,30 @@ class AuthViewModel(
 
     fun onEmailChange(value: String) {
         _uiState.update {
+            val emailChanged = !it.email.equals(value, ignoreCase = true)
             it.copy(
                 email = value,
                 maskedEmail = SupabaseAuthConfig.maskEmail(value),
                 emailError = null,
-                emailBanner = null
+                emailBanner = if (emailChanged) null else it.emailBanner,
+                otpDeliveryState = if (emailChanged) OtpDeliveryState.Idle else it.otpDeliveryState
+            )
+        }
+    }
+
+    fun prepareManualOtpEntry() {
+        _uiState.update {
+            val uncertainBanner = if (it.isOtpDeliveryUncertain) {
+                IntegrationBanner(
+                    message = AuthMessages.DELIVERY_UNCERTAIN_OTP_HINT,
+                    kind = IntegrationBannerKind.WARNING
+                )
+            } else {
+                it.otpBanner
+            }
+            it.copy(
+                otpError = null,
+                otpBanner = uncertainBanner
             )
         }
     }
@@ -133,7 +165,13 @@ class AuthViewModel(
 
     fun onOtpChange(raw: String) {
         val digits = raw.filter { it.isDigit() }.take(6)
-        _uiState.update { it.copy(otpCode = digits, otpError = null, otpBanner = null) }
+        _uiState.update {
+            it.copy(
+                otpCode = digits,
+                otpError = null,
+                otpBanner = if (it.isOtpDeliveryUncertain) it.otpBanner else null
+            )
+        }
     }
 
     fun requestOtpCode(onDispatched: () -> Unit = {}) {
@@ -153,13 +191,15 @@ class AuthViewModel(
         }
 
         otpRequestJob = viewModelScope.launch {
+            val masked = SupabaseAuthConfig.maskEmail(trimmedEmail)
             _uiState.update {
                 it.copy(
                     emailLoading = true,
                     emailError = null,
                     termsError = null,
                     emailBanner = null,
-                    maskedEmail = SupabaseAuthConfig.maskEmail(trimmedEmail)
+                    maskedEmail = masked,
+                    otpDeliveryState = OtpDeliveryState.RequestingOtp
                 )
             }
             try {
@@ -175,6 +215,10 @@ class AuthViewModel(
                             it.copy(
                                 emailLoading = false,
                                 maskedEmail = result.value.maskedEmail,
+                                otpDeliveryState = OtpDeliveryState.OtpSent(
+                                    maskedEmail = result.value.maskedEmail,
+                                    cooldownSeconds = result.value.cooldownSeconds
+                                ),
                                 emailBanner = IntegrationBanner(
                                     message = "A 6-digit verification code was sent to ${result.value.maskedEmail}.",
                                     kind = IntegrationBannerKind.SUCCESS
@@ -189,24 +233,52 @@ class AuthViewModel(
                         onDispatched()
                     }
                     is AuthResult.Failure -> {
-                        val kind = if (result.error.kind == AuthErrorKind.NOT_CONFIGURED) {
-                            IntegrationBannerKind.INFO
-                        } else {
-                            IntegrationBannerKind.ERROR
+                        val kind = when (result.error.kind) {
+                            AuthErrorKind.NOT_CONFIGURED -> IntegrationBannerKind.INFO
+                            AuthErrorKind.DELIVERY_UNCERTAIN -> IntegrationBannerKind.WARNING
+                            else -> IntegrationBannerKind.ERROR
+                        }
+                        val deliveryState = when (result.error.kind) {
+                            AuthErrorKind.DELIVERY_UNCERTAIN -> OtpDeliveryState.DeliveryUncertain(
+                                maskedEmail = masked,
+                                message = result.error.message
+                            )
+                            AuthErrorKind.RATE_LIMITED -> OtpDeliveryState.RateLimited(
+                                message = result.error.message,
+                                retryAfterSeconds = result.error.retryAfterSeconds
+                            )
+                            else -> OtpDeliveryState.RequestFailed(
+                                message = result.error.message,
+                                kind = result.error.kind
+                            )
                         }
                         result.error.retryAfterSeconds?.let { wait ->
                             if (wait > 0) startResendCountdown(wait)
                         }
+                        val isUncertain = result.error.kind == AuthErrorKind.DELIVERY_UNCERTAIN
                         _uiState.update {
                             it.copy(
                                 emailLoading = false,
+                                otpDeliveryState = deliveryState,
                                 emailBanner = IntegrationBanner(result.error.message, kind),
+                                otpCode = if (isUncertain) "" else it.otpCode,
+                                otpError = if (isUncertain) null else it.otpError,
+                                otpLoading = if (isUncertain) false else it.otpLoading,
+                                otpBanner = if (isUncertain) {
+                                    IntegrationBanner(result.error.message, IntegrationBannerKind.WARNING)
+                                } else {
+                                    it.otpBanner
+                                },
                                 networkNotice = if (result.error.kind == AuthErrorKind.NETWORK_UNAVAILABLE) {
                                     result.error.message
                                 } else {
                                     it.networkNotice
                                 }
                             )
+                        }
+                        if (isUncertain) {
+                            // Never auto-retry; move straight to OTP entry so any delivered code can be verified.
+                            onDispatched()
                         }
                     }
                 }
@@ -222,7 +294,12 @@ class AuthViewModel(
 
         val otpErr = FormValidators.validateOtp(current.otpCode)
         if (otpErr != null) {
-            _uiState.update { it.copy(otpError = otpErr, otpBanner = null) }
+            _uiState.update {
+                it.copy(
+                    otpError = otpErr,
+                    otpBanner = if (it.isOtpDeliveryUncertain) it.otpBanner else null
+                )
+            }
             return
         }
 
@@ -231,7 +308,21 @@ class AuthViewModel(
         val mode = current.activeMode
 
         otpVerifyJob = viewModelScope.launch {
-            _uiState.update { it.copy(otpLoading = true, otpError = null, otpBanner = null) }
+            val wasDeliveryUncertain = current.isOtpDeliveryUncertain
+            val preservedUncertaintyBanner = if (wasDeliveryUncertain) {
+                current.otpBanner?.takeIf { it.kind == IntegrationBannerKind.WARNING }
+                    ?: IntegrationBanner(AuthMessages.DELIVERY_UNCERTAIN, IntegrationBannerKind.WARNING)
+            } else {
+                null
+            }
+            _uiState.update {
+                it.copy(
+                    otpLoading = true,
+                    otpError = null,
+                    otpBanner = preservedUncertaintyBanner,
+                    otpDeliveryState = OtpDeliveryState.VerifyingOtp
+                )
+            }
             try {
                 when (val result = authRepository.verifyOtp(email = email, code = code, mode = mode)) {
                     is AuthResult.Success -> {
@@ -243,6 +334,7 @@ class AuthViewModel(
                                 otpCode = "",
                                 otpError = null,
                                 resendSecondsRemaining = 0,
+                                otpDeliveryState = OtpDeliveryState.Authenticated(result.value),
                                 otpBanner = IntegrationBanner("Email verified.", IntegrationBannerKind.SUCCESS),
                                 sessionState = AccountSessionState.Authenticated(
                                     user = result.value,
@@ -259,15 +351,18 @@ class AuthViewModel(
                             it.copy(
                                 otpLoading = false,
                                 otpCode = if (isExpired) "" else it.otpCode,
+                                otpDeliveryState = OtpDeliveryState.VerificationFailed(
+                                    message = result.error.message,
+                                    kind = result.error.kind,
+                                    wasDeliveryUncertain = wasDeliveryUncertain
+                                ),
                                 otpError = if (result.error.kind == AuthErrorKind.NOT_CONFIGURED) null else result.error.message,
-                                otpBanner = if (result.error.kind == AuthErrorKind.NOT_CONFIGURED) {
-                                    IntegrationBanner(result.error.message, IntegrationBannerKind.INFO)
-                                } else if (result.error.kind == AuthErrorKind.NETWORK_UNAVAILABLE ||
-                                    result.error.kind == AuthErrorKind.SERVICE_UNAVAILABLE
-                                ) {
-                                    IntegrationBanner(result.error.message, IntegrationBannerKind.ERROR)
-                                } else {
-                                    null
+                                otpBanner = when (result.error.kind) {
+                                    AuthErrorKind.NOT_CONFIGURED ->
+                                        IntegrationBanner(result.error.message, IntegrationBannerKind.INFO)
+                                    AuthErrorKind.NETWORK_UNAVAILABLE, AuthErrorKind.SERVICE_UNAVAILABLE ->
+                                        IntegrationBanner(result.error.message, IntegrationBannerKind.ERROR)
+                                    else -> preservedUncertaintyBanner
                                 }
                             )
                         }
@@ -284,9 +379,22 @@ class AuthViewModel(
         if (current.resendSecondsRemaining > 0 || current.otpLoading || otpRequestJob?.isActive == true) return
 
         val email = current.email.trim()
+        val emailErr = FormValidators.validateEmail(email)
+        if (emailErr != null) {
+            _uiState.update { it.copy(otpError = emailErr, otpBanner = null) }
+            return
+        }
         val mode = current.activeMode
+        val masked = SupabaseAuthConfig.maskEmail(email)
         otpRequestJob = viewModelScope.launch {
-            _uiState.update { it.copy(otpLoading = true, otpError = null, otpBanner = null) }
+            _uiState.update {
+                it.copy(
+                    otpLoading = true,
+                    otpError = null,
+                    otpBanner = null,
+                    otpDeliveryState = OtpDeliveryState.RequestingOtp
+                )
+            }
             try {
                 when (
                     val result = authRepository.requestOtp(
@@ -301,6 +409,10 @@ class AuthViewModel(
                                 otpLoading = false,
                                 otpCode = "",
                                 maskedEmail = result.value.maskedEmail,
+                                otpDeliveryState = OtpDeliveryState.OtpSent(
+                                    maskedEmail = result.value.maskedEmail,
+                                    cooldownSeconds = result.value.cooldownSeconds
+                                ),
                                 otpBanner = IntegrationBanner(
                                     message = "A new 6-digit code was sent to ${result.value.maskedEmail}.",
                                     kind = IntegrationBannerKind.SUCCESS
@@ -310,19 +422,35 @@ class AuthViewModel(
                         startResendCountdown(result.value.cooldownSeconds)
                     }
                     is AuthResult.Failure -> {
+                        val kind = when (result.error.kind) {
+                            AuthErrorKind.NOT_CONFIGURED -> IntegrationBannerKind.INFO
+                            AuthErrorKind.DELIVERY_UNCERTAIN -> IntegrationBannerKind.WARNING
+                            else -> IntegrationBannerKind.ERROR
+                        }
+                        val deliveryState = when (result.error.kind) {
+                            AuthErrorKind.DELIVERY_UNCERTAIN -> OtpDeliveryState.DeliveryUncertain(
+                                maskedEmail = masked,
+                                message = result.error.message
+                            )
+                            AuthErrorKind.RATE_LIMITED -> OtpDeliveryState.RateLimited(
+                                message = result.error.message,
+                                retryAfterSeconds = result.error.retryAfterSeconds
+                            )
+                            else -> OtpDeliveryState.RequestFailed(
+                                message = result.error.message,
+                                kind = result.error.kind
+                            )
+                        }
                         result.error.retryAfterSeconds?.let { wait ->
                             if (wait > 0) startResendCountdown(wait)
                         }
                         _uiState.update {
                             it.copy(
                                 otpLoading = false,
+                                otpDeliveryState = deliveryState,
                                 otpBanner = IntegrationBanner(
                                     message = result.error.message,
-                                    kind = if (result.error.kind == AuthErrorKind.NOT_CONFIGURED) {
-                                        IntegrationBannerKind.INFO
-                                    } else {
-                                        IntegrationBannerKind.ERROR
-                                    }
+                                    kind = kind
                                 )
                             )
                         }
@@ -457,7 +585,6 @@ class AuthViewModel(
     }
 
     fun changeEmail() {
-        countdownJob?.cancel()
         otpVerifyJob?.cancel()
         _uiState.update {
             it.copy(
@@ -465,7 +592,6 @@ class AuthViewModel(
                 otpError = null,
                 otpBanner = null,
                 otpLoading = false,
-                resendSecondsRemaining = 0,
                 emailBanner = null
             )
         }
@@ -479,7 +605,8 @@ class AuthViewModel(
                 otpError = null,
                 otpBanner = null,
                 otpLoading = false,
-                resendSecondsRemaining = 0
+                resendSecondsRemaining = 0,
+                otpDeliveryState = OtpDeliveryState.Idle
             )
         }
     }
@@ -530,11 +657,12 @@ class AuthViewModel(
                         val isOffline = result.error.kind == AuthErrorKind.NETWORK_UNAVAILABLE ||
                             result.error.kind == AuthErrorKind.SERVICE_UNAVAILABLE
                         _uiState.update {
+                            val existingUser = it.authenticatedUser
                             it.copy(
                                 accountRefreshing = false,
-                                sessionState = if (isOffline && it.authenticatedUser != null) {
+                                sessionState = if (isOffline && existingUser != null) {
                                     AccountSessionState.Authenticated(
-                                        user = it.authenticatedUser!!,
+                                        user = existingUser,
                                         isOffline = true,
                                         statusNotice = "Offline — local encrypted vault remains available."
                                     )
@@ -562,11 +690,30 @@ class AuthViewModel(
 
     fun onPendingEmailChangeInput(value: String) {
         _uiState.update {
+            val changed = !it.pendingEmailChange.equals(value, ignoreCase = true)
             it.copy(
                 pendingEmailChange = value,
                 pendingEmailChangeMasked = SupabaseAuthConfig.maskEmail(value),
                 emailChangeError = null,
-                emailChangeBanner = null
+                emailChangeBanner = if (changed) null else it.emailChangeBanner,
+                emailChangeDeliveryState = if (changed) OtpDeliveryState.Idle else it.emailChangeDeliveryState
+            )
+        }
+    }
+
+    fun prepareManualEmailChangeOtpEntry() {
+        _uiState.update {
+            val banner = if (it.isEmailChangeDeliveryUncertain) {
+                IntegrationBanner(
+                    message = AuthMessages.DELIVERY_UNCERTAIN_OTP_HINT,
+                    kind = IntegrationBannerKind.WARNING
+                )
+            } else {
+                it.emailChangeOtpBanner
+            }
+            it.copy(
+                emailChangeOtpError = null,
+                emailChangeOtpBanner = banner
             )
         }
     }
@@ -577,7 +724,7 @@ class AuthViewModel(
             it.copy(
                 emailChangeOtpCode = digits,
                 emailChangeOtpError = null,
-                emailChangeOtpBanner = null
+                emailChangeOtpBanner = if (it.isEmailChangeDeliveryUncertain) it.emailChangeOtpBanner else null
             )
         }
     }
@@ -593,12 +740,14 @@ class AuthViewModel(
         }
 
         emailChangeRequestJob = viewModelScope.launch {
+            val masked = SupabaseAuthConfig.maskEmail(trimmed)
             _uiState.update {
                 it.copy(
                     emailChangeLoading = true,
                     emailChangeError = null,
                     emailChangeBanner = null,
-                    pendingEmailChangeMasked = SupabaseAuthConfig.maskEmail(trimmed)
+                    pendingEmailChangeMasked = masked,
+                    emailChangeDeliveryState = OtpDeliveryState.RequestingOtp
                 )
             }
             try {
@@ -611,6 +760,10 @@ class AuthViewModel(
                                 emailChangeOtpCode = "",
                                 emailChangeOtpError = null,
                                 emailChangeOtpBanner = null,
+                                emailChangeDeliveryState = OtpDeliveryState.OtpSent(
+                                    maskedEmail = result.value.maskedPendingEmail,
+                                    cooldownSeconds = result.value.cooldownSeconds
+                                ),
                                 emailChangeBanner = IntegrationBanner(
                                     message = "Verification code sent to ${result.value.maskedPendingEmail}. Your current email stays active until verified.",
                                     kind = IntegrationBannerKind.SUCCESS
@@ -621,21 +774,49 @@ class AuthViewModel(
                         onDispatched()
                     }
                     is AuthResult.Failure -> {
+                        val kind = when (result.error.kind) {
+                            AuthErrorKind.NOT_CONFIGURED -> IntegrationBannerKind.INFO
+                            AuthErrorKind.DELIVERY_UNCERTAIN -> IntegrationBannerKind.WARNING
+                            else -> IntegrationBannerKind.ERROR
+                        }
+                        val deliveryState = when (result.error.kind) {
+                            AuthErrorKind.DELIVERY_UNCERTAIN -> OtpDeliveryState.DeliveryUncertain(
+                                maskedEmail = masked,
+                                message = result.error.message
+                            )
+                            AuthErrorKind.RATE_LIMITED -> OtpDeliveryState.RateLimited(
+                                message = result.error.message,
+                                retryAfterSeconds = result.error.retryAfterSeconds
+                            )
+                            else -> OtpDeliveryState.RequestFailed(
+                                message = result.error.message,
+                                kind = result.error.kind
+                            )
+                        }
                         result.error.retryAfterSeconds?.let { wait ->
                             if (wait > 0) startEmailChangeCountdown(wait)
                         }
+                        val isUncertain = result.error.kind == AuthErrorKind.DELIVERY_UNCERTAIN
                         _uiState.update {
                             it.copy(
                                 emailChangeLoading = false,
+                                emailChangeDeliveryState = deliveryState,
+                                emailChangeOtpCode = if (isUncertain) "" else it.emailChangeOtpCode,
+                                emailChangeOtpError = if (isUncertain) null else it.emailChangeOtpError,
+                                emailChangeOtpLoading = if (isUncertain) false else it.emailChangeOtpLoading,
+                                emailChangeOtpBanner = if (isUncertain) {
+                                    IntegrationBanner(result.error.message, IntegrationBannerKind.WARNING)
+                                } else {
+                                    it.emailChangeOtpBanner
+                                },
                                 emailChangeBanner = IntegrationBanner(
                                     message = result.error.message,
-                                    kind = if (result.error.kind == AuthErrorKind.NOT_CONFIGURED) {
-                                        IntegrationBannerKind.INFO
-                                    } else {
-                                        IntegrationBannerKind.ERROR
-                                    }
+                                    kind = kind
                                 )
                             )
+                        }
+                        if (isUncertain) {
+                            onDispatched()
                         }
                     }
                 }
@@ -651,8 +832,21 @@ class AuthViewModel(
             return
         }
         val trimmed = current.pendingEmailChange.trim()
+        val emailErr = FormValidators.validateEmail(trimmed)
+        if (emailErr != null) {
+            _uiState.update { it.copy(emailChangeOtpError = emailErr, emailChangeOtpBanner = null) }
+            return
+        }
+        val masked = SupabaseAuthConfig.maskEmail(trimmed)
         emailChangeRequestJob = viewModelScope.launch {
-            _uiState.update { it.copy(emailChangeOtpLoading = true, emailChangeOtpError = null, emailChangeOtpBanner = null) }
+            _uiState.update {
+                it.copy(
+                    emailChangeOtpLoading = true,
+                    emailChangeOtpError = null,
+                    emailChangeOtpBanner = null,
+                    emailChangeDeliveryState = OtpDeliveryState.RequestingOtp
+                )
+            }
             try {
                 when (val result = authRepository.requestEmailChange(trimmed)) {
                     is AuthResult.Success -> {
@@ -661,6 +855,10 @@ class AuthViewModel(
                                 emailChangeOtpLoading = false,
                                 emailChangeOtpCode = "",
                                 pendingEmailChangeMasked = result.value.maskedPendingEmail,
+                                emailChangeDeliveryState = OtpDeliveryState.OtpSent(
+                                    maskedEmail = result.value.maskedPendingEmail,
+                                    cooldownSeconds = result.value.cooldownSeconds
+                                ),
                                 emailChangeOtpBanner = IntegrationBanner(
                                     message = "A new 6-digit code was sent to ${result.value.maskedPendingEmail}.",
                                     kind = IntegrationBannerKind.SUCCESS
@@ -670,15 +868,35 @@ class AuthViewModel(
                         startEmailChangeCountdown(result.value.cooldownSeconds)
                     }
                     is AuthResult.Failure -> {
+                        val kind = when (result.error.kind) {
+                            AuthErrorKind.NOT_CONFIGURED -> IntegrationBannerKind.INFO
+                            AuthErrorKind.DELIVERY_UNCERTAIN -> IntegrationBannerKind.WARNING
+                            else -> IntegrationBannerKind.ERROR
+                        }
+                        val deliveryState = when (result.error.kind) {
+                            AuthErrorKind.DELIVERY_UNCERTAIN -> OtpDeliveryState.DeliveryUncertain(
+                                maskedEmail = masked,
+                                message = result.error.message
+                            )
+                            AuthErrorKind.RATE_LIMITED -> OtpDeliveryState.RateLimited(
+                                message = result.error.message,
+                                retryAfterSeconds = result.error.retryAfterSeconds
+                            )
+                            else -> OtpDeliveryState.RequestFailed(
+                                message = result.error.message,
+                                kind = result.error.kind
+                            )
+                        }
                         result.error.retryAfterSeconds?.let { wait ->
                             if (wait > 0) startEmailChangeCountdown(wait)
                         }
                         _uiState.update {
                             it.copy(
                                 emailChangeOtpLoading = false,
+                                emailChangeDeliveryState = deliveryState,
                                 emailChangeOtpBanner = IntegrationBanner(
                                     message = result.error.message,
-                                    kind = IntegrationBannerKind.ERROR
+                                    kind = kind
                                 )
                             )
                         }
@@ -695,14 +913,32 @@ class AuthViewModel(
         if (current.emailChangeOtpLoading || emailChangeVerifyJob?.isActive == true) return
         val otpErr = FormValidators.validateOtp(current.emailChangeOtpCode)
         if (otpErr != null) {
-            _uiState.update { it.copy(emailChangeOtpError = otpErr, emailChangeOtpBanner = null) }
+            _uiState.update {
+                it.copy(
+                    emailChangeOtpError = otpErr,
+                    emailChangeOtpBanner = if (it.isEmailChangeDeliveryUncertain) it.emailChangeOtpBanner else null
+                )
+            }
             return
         }
 
         val pendingEmail = current.pendingEmailChange.trim()
         val code = current.emailChangeOtpCode
         emailChangeVerifyJob = viewModelScope.launch {
-            _uiState.update { it.copy(emailChangeOtpLoading = true, emailChangeOtpError = null, emailChangeOtpBanner = null) }
+            val wasDeliveryUncertain = current.isEmailChangeDeliveryUncertain
+            val preservedUncertaintyBanner = if (wasDeliveryUncertain) {
+                current.emailChangeOtpBanner?.takeIf { it.kind == IntegrationBannerKind.WARNING }
+                    ?: IntegrationBanner(AuthMessages.DELIVERY_UNCERTAIN, IntegrationBannerKind.WARNING)
+            } else {
+                null
+            }
+            _uiState.update {
+                it.copy(
+                    emailChangeOtpLoading = true,
+                    emailChangeOtpError = null,
+                    emailChangeOtpBanner = preservedUncertaintyBanner
+                )
+            }
             try {
                 when (val result = authRepository.verifyEmailChangeOtp(pendingEmail, code)) {
                     is AuthResult.Success -> {
@@ -726,7 +962,8 @@ class AuthViewModel(
                                 emailChangeOtpError = null,
                                 emailChangeOtpLoading = false,
                                 emailChangeOtpBanner = null,
-                                emailChangeResendSeconds = 0
+                                emailChangeResendSeconds = 0,
+                                emailChangeDeliveryState = OtpDeliveryState.Authenticated(result.value)
                             )
                         }
                         onVerified(result.value)
@@ -737,7 +974,13 @@ class AuthViewModel(
                             it.copy(
                                 emailChangeOtpLoading = false,
                                 emailChangeOtpCode = if (isExpired) "" else it.emailChangeOtpCode,
-                                emailChangeOtpError = result.error.message
+                                emailChangeOtpError = result.error.message,
+                                emailChangeOtpBanner = preservedUncertaintyBanner,
+                                emailChangeDeliveryState = OtpDeliveryState.VerificationFailed(
+                                    message = result.error.message,
+                                    kind = result.error.kind,
+                                    wasDeliveryUncertain = wasDeliveryUncertain
+                                )
                             )
                         }
                     }
@@ -763,7 +1006,8 @@ class AuthViewModel(
                 emailChangeOtpError = null,
                 emailChangeOtpLoading = false,
                 emailChangeOtpBanner = null,
-                emailChangeResendSeconds = 0
+                emailChangeResendSeconds = 0,
+                emailChangeDeliveryState = OtpDeliveryState.Idle
             )
         }
     }

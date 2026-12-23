@@ -24,6 +24,11 @@
 
 export const MAX_WEBHOOK_BODY_BYTES = 65_536;
 export const MAX_DOWNSTREAM_BODY_BYTES = 16_384;
+// Official Supabase Auth HTTP hooks enforce a strict 5.0-second deadline.
+// Keep downstream forwarding bounded safely below 5 s so webhook verification,
+// HMAC signing, and structured JSON error responses complete in time.
+export const MIN_DOWNSTREAM_TIMEOUT_MS = 1_000;
+export const MAX_DOWNSTREAM_TIMEOUT_MS = 4_500;
 export const DEFAULT_DOWNSTREAM_TIMEOUT_MS = 4_000;
 export const WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS = 300;
 export const DEFAULT_REPLAY_TTL_SECONDS = WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS * 2;
@@ -34,6 +39,7 @@ export const MIN_WEBHOOK_SECRET_BYTES = 16;
 export const CANONICAL_MESSAGE_VERSION = "KEYSTACK-MAILER-V2";
 export const SIGNATURE_VERSION_HEADER = "v2";
 export const REJECTION_DIAGNOSTIC_EVENT = "send_email_hook_rejected";
+export const LIFECYCLE_DIAGNOSTIC_EVENT = "send_email_hook_lifecycle";
 
 /**
  * Email authentication actions supported by VAULT's manual 6-digit numeric OTP flow:
@@ -123,10 +129,28 @@ export interface OtpRejectionDiagnostics {
   email_action_type: SupportedEmailAction;
 }
 
+export type LifecycleEventName =
+  | "hook_request_received"
+  | "webhook_validated"
+  | "mailer_request_started"
+  | "mailer_response_received"
+  | "downstream_timeout"
+  | "delivery_confirmed"
+  | "delivery_uncertain";
+
+export interface LifecycleDiagnosticLog {
+  event: typeof LIFECYCLE_DIAGNOSTIC_EVENT;
+  stage: LifecycleEventName;
+  status?: number;
+  duration_ms?: number;
+  uncertain?: boolean;
+}
+
 export interface RejectionDiagnosticLog {
   event: typeof REJECTION_DIAGNOSTIC_EVENT;
   status: number;
   code: string;
+  uncertain?: boolean;
   token_present?: boolean;
   token_type?: SafeTokenType;
   token_length?: number | null;
@@ -142,6 +166,7 @@ export interface SendEmailHandlerDeps {
   generateNonce?: () => string;
   replayGuard?: WebhookReplayGuard;
   logRejection?: (entry: RejectionDiagnosticLog) => void;
+  logEvent?: (entry: LifecycleDiagnosticLog) => void;
 }
 
 export interface ForwardingPayload {
@@ -201,6 +226,7 @@ function errorResponse(
   code: string,
   message: string,
   extraHeaders?: Record<string, string>,
+  uncertain?: boolean,
 ): Response {
   const headers: Record<string, string> = {
     "Content-Type": "application/json; charset=utf-8",
@@ -208,10 +234,48 @@ function errorResponse(
     "X-Content-Type-Options": "nosniff",
     ...extraHeaders,
   };
-  return new Response(JSON.stringify({ error: { code, message } }), {
+  const errorBody: { code: string; message: string; uncertain?: boolean } = {
+    code,
+    message,
+  };
+  if (uncertain === true) {
+    errorBody.uncertain = true;
+  }
+  return new Response(JSON.stringify({ error: errorBody }), {
     status,
     headers,
   });
+}
+
+/**
+ * Safely parses and clamps a configured downstream timeout strictly inside Supabase Auth's
+ * 5.0-second HTTP Hook deadline (`[MIN_DOWNSTREAM_TIMEOUT_MS, MAX_DOWNSTREAM_TIMEOUT_MS]`).
+ * Returns `DEFAULT_DOWNSTREAM_TIMEOUT_MS` for missing, non-finite, or non-numeric values.
+ */
+export function resolveDownstreamTimeoutMs(raw: unknown): number {
+  let parsed: number;
+  if (typeof raw === "number") {
+    parsed = raw;
+  } else if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) return DEFAULT_DOWNSTREAM_TIMEOUT_MS;
+    parsed = Number(trimmed);
+  } else {
+    return DEFAULT_DOWNSTREAM_TIMEOUT_MS;
+  }
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return DEFAULT_DOWNSTREAM_TIMEOUT_MS;
+  }
+  return Math.min(
+    MAX_DOWNSTREAM_TIMEOUT_MS,
+    Math.max(MIN_DOWNSTREAM_TIMEOUT_MS, Math.floor(parsed)),
+  );
+}
+
+function isAbortOrTimeoutError(err: unknown): boolean {
+  if (typeof err !== "object" || err === null) return false;
+  const name = (err as { name?: unknown }).name;
+  return name === "AbortError" || name === "TimeoutError";
 }
 
 /**
@@ -702,9 +766,25 @@ export async function forwardOtpToMailer(
   signed: SignedForwardingRequest,
   timeoutMs: number,
   fetchFn: typeof fetch,
+  options?: {
+    nowMs?: () => number;
+    emitEvent?: (entry: LifecycleDiagnosticLog) => void;
+  },
 ): Promise<ForwardOutcome> {
+  const effectiveTimeoutMs =
+    Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? Math.floor(timeoutMs)
+      : DEFAULT_DOWNSTREAM_TIMEOUT_MS;
+  const clock = options?.nowMs ?? (() => Date.now());
+  const emit = options?.emitEvent;
+  const startedAt = clock();
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const timer = setTimeout(() => controller.abort(), effectiveTimeoutMs);
+
+  emit?.({
+    event: LIFECYCLE_DIAGNOSTIC_EVENT,
+    stage: "mailer_request_started",
+  });
 
   try {
     let response = await fetchFn(mailerUrl.toString(), {
@@ -737,6 +817,13 @@ export async function forwardOtpToMailer(
         signal: controller.signal,
       });
     }
+
+    emit?.({
+      event: LIFECYCLE_DIAGNOSTIC_EVENT,
+      stage: "mailer_response_received",
+      status: response.status,
+      duration_ms: Math.max(0, Math.round(clock() - startedAt)),
+    });
 
     if (!response.ok) {
       const definitePreSendRejection =
@@ -824,7 +911,15 @@ export async function forwardOtpToMailer(
 
     return { ok: true };
   } catch (err) {
-    if (err instanceof Error && err.name === "AbortError") {
+    const durationMs = Math.max(0, Math.round(clock() - startedAt));
+    if (isAbortOrTimeoutError(err)) {
+      emit?.({
+        event: LIFECYCLE_DIAGNOSTIC_EVENT,
+        stage: "downstream_timeout",
+        status: 504,
+        duration_ms: durationMs,
+        uncertain: true,
+      });
       return {
         ok: false,
         status: 504,
@@ -926,14 +1021,27 @@ export function createSendEmailHandler(
       console.warn(JSON.stringify(entry));
     });
 
-  // Logs strictly { event, status, code } for deliberate rejections, plus strictly
-  // allowlisted structural metadata (no token value/fragment) when code === "invalid_otp".
+  const logEvent = deps.logEvent;
+
+  function emitLifecycle(entry: LifecycleDiagnosticLog): void {
+    if (!logEvent) return;
+    try {
+      logEvent(entry);
+    } catch {
+      // Diagnostic logging must never alter or break the HTTP response.
+    }
+  }
+
+  // Logs strictly { event, status, code } for definite rejections, plus `uncertain: true`
+  // when delivery may already have occurred, and allowlisted structural metadata (no token
+  // value/fragment) when code === "invalid_otp".
   function reject(
     status: number,
     code: string,
     message: string,
     extraHeaders?: Record<string, string>,
     diagnostics?: OtpRejectionDiagnostics,
+    uncertain?: boolean,
   ): Response {
     const safeCode = /^[a-z0-9_]+$/.test(code) ? code : "unknown";
     const entry: RejectionDiagnosticLog = {
@@ -941,6 +1049,9 @@ export function createSendEmailHandler(
       status,
       code: safeCode,
     };
+    if (uncertain === true) {
+      entry.uncertain = true;
+    }
     if (safeCode === "invalid_otp" && diagnostics) {
       entry.token_present = Boolean(diagnostics.token_present);
       entry.token_type = SAFE_TOKEN_TYPES.has(diagnostics.token_type)
@@ -963,10 +1074,15 @@ export function createSendEmailHandler(
     } catch {
       // Diagnostic logging must never alter or break the HTTP response.
     }
-    return errorResponse(status, code, message, extraHeaders);
+    return errorResponse(status, code, message, extraHeaders, uncertain);
   }
 
   return async (req: Request): Promise<Response> => {
+    emitLifecycle({
+      event: LIFECYCLE_DIAGNOSTIC_EVENT,
+      stage: "hook_request_received",
+    });
+
     // 1. Accept POST only.
     if (req.method !== "POST") {
       return reject(405, "method_not_allowed", "Only POST requests are allowed.", {
@@ -1074,6 +1190,11 @@ export function createSendEmailHandler(
       );
     }
 
+    emitLifecycle({
+      event: LIFECYCLE_DIAGNOSTIC_EVENT,
+      stage: "webhook_validated",
+    });
+
     // 10. Generate CSPRNG nonce and sign forwarding request (including verified `webhook_id`).
     const nonce = generateNonce();
     if (!NONCE_REGEX.test(nonce)) {
@@ -1105,6 +1226,9 @@ export function createSendEmailHandler(
           409,
           "webhook_in_progress",
           "Webhook delivery is already in progress.",
+          undefined,
+          undefined,
+          true,
         );
       }
       if (status === "uncertain") {
@@ -1112,34 +1236,72 @@ export function createSendEmailHandler(
           409,
           "webhook_uncertain",
           "Previous delivery outcome is uncertain; automatic resend blocked.",
+          undefined,
+          undefined,
+          true,
         );
       }
     }
 
-    // 12. Forward once with timeout compatible with Supabase's HTTP Hook limit.
-    const timeoutMs = config.downstreamTimeoutMs ?? DEFAULT_DOWNSTREAM_TIMEOUT_MS;
+    // 12. Forward once with timeout compatible with Supabase's 5.0-second HTTP Hook limit.
+    const timeoutMs =
+      config.downstreamTimeoutMs !== undefined
+        ? (Number.isFinite(config.downstreamTimeoutMs) && config.downstreamTimeoutMs > 0
+            ? Math.floor(config.downstreamTimeoutMs)
+            : DEFAULT_DOWNSTREAM_TIMEOUT_MS)
+        : DEFAULT_DOWNSTREAM_TIMEOUT_MS;
     let forwardOutcome: ForwardOutcome;
     try {
-      forwardOutcome = await forwardOtpToMailer(mailerUrl, signedRequest, timeoutMs, fetchFn);
+      forwardOutcome = await forwardOtpToMailer(mailerUrl, signedRequest, timeoutMs, fetchFn, {
+        nowMs,
+        emitEvent: emitLifecycle,
+      });
     } catch {
       replayGuard?.markUncertain(verifiedWebhookId, nowSeconds);
+      emitLifecycle({
+        event: LIFECYCLE_DIAGNOSTIC_EVENT,
+        stage: "delivery_uncertain",
+        status: 502,
+        uncertain: true,
+      });
       return reject(
         502,
         "downstream_network_error",
         "Could not reach the downstream email service.",
+        undefined,
+        undefined,
+        true,
       );
     }
 
     if (!forwardOutcome.ok) {
       if (forwardOutcome.uncertain) {
         replayGuard?.markUncertain(verifiedWebhookId, nowSeconds);
+        emitLifecycle({
+          event: LIFECYCLE_DIAGNOSTIC_EVENT,
+          stage: "delivery_uncertain",
+          status: forwardOutcome.status,
+          uncertain: true,
+        });
       } else {
         replayGuard?.release(verifiedWebhookId);
       }
-      return reject(forwardOutcome.status, forwardOutcome.code, forwardOutcome.message);
+      return reject(
+        forwardOutcome.status,
+        forwardOutcome.code,
+        forwardOutcome.message,
+        undefined,
+        undefined,
+        forwardOutcome.uncertain,
+      );
     }
 
     replayGuard?.markDelivered(verifiedWebhookId, nowSeconds);
+    emitLifecycle({
+      event: LIFECYCLE_DIAGNOSTIC_EVENT,
+      stage: "delivery_confirmed",
+      status: 200,
+    });
 
     // Supabase Send Email Hook expects HTTP 200 with an empty JSON object on success.
     // Never return OTP, email, or downstream metadata in the response.

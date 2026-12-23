@@ -1,5 +1,7 @@
 package com.example.ui.screens.account
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,10 +21,15 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.MarkEmailRead
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -39,7 +46,9 @@ import com.example.ui.components.VaultIntegrationBanner
 import com.example.ui.components.VaultSquircleIcon
 import com.example.ui.components.VaultTextField
 import com.example.ui.components.VaultTopBar
+import com.example.ui.theme.VaultMotion
 import com.example.ui.theme.VaultSpacing
+import com.example.ui.theme.VaultTheme
 import com.example.viewmodel.AuthUiState
 
 /**
@@ -55,6 +64,8 @@ fun EmailChangeOtpScreen(
     onCancelClick: () -> Unit
 ) {
     val focusManager = LocalFocusManager.current
+    val reducedMotion = VaultTheme.isReducedMotion
+    var showUncertainResendDialog by remember { mutableStateOf(false) }
     val maskedTarget = uiState.pendingEmailChangeMasked.ifBlank {
         SupabaseAuthConfig.maskEmail(uiState.pendingEmailChange)
     }
@@ -88,6 +99,7 @@ fun EmailChangeOtpScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .widthIn(max = 520.dp)
+                        .animateContentSize()
                 ) {
                     VaultSquircleIcon(
                         icon = Icons.Outlined.MarkEmailRead,
@@ -105,19 +117,29 @@ fun EmailChangeOtpScreen(
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "Enter the verification code sent to $maskedTarget. Your existing email remains unchanged until confirmed.",
+                        text = if (uiState.isEmailChangeDeliveryUncertain) {
+                            "Enter the verification code if received at $maskedTarget. Your existing email remains unchanged until confirmed."
+                        } else {
+                            "Enter the verification code sent to $maskedTarget. Your existing email remains unchanged until confirmed."
+                        },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
 
                     Spacer(modifier = Modifier.height(VaultSpacing.Lg))
 
-                    uiState.emailChangeOtpBanner?.let { banner ->
-                        VaultIntegrationBanner(
-                            banner = banner,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Spacer(modifier = Modifier.height(VaultSpacing.Md))
+                    AnimatedVisibility(
+                        visible = uiState.emailChangeOtpBanner != null,
+                        enter = VaultMotion.bannerEnter(reducedMotion),
+                        exit = VaultMotion.bannerExit(reducedMotion)
+                    ) {
+                        Column {
+                            VaultIntegrationBanner(
+                                banner = uiState.emailChangeOtpBanner,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Spacer(modifier = Modifier.height(VaultSpacing.Md))
+                        }
                     }
 
                     VaultTextField(
@@ -146,6 +168,7 @@ fun EmailChangeOtpScreen(
 
                     VaultButton(
                         text = if (uiState.emailChangeOtpLoading) "Verifying..." else "Verify & Update Email",
+                        loading = uiState.emailChangeOtpLoading,
                         onClick = {
                             focusManager.clearFocus()
                             onVerifyClick()
@@ -170,7 +193,13 @@ fun EmailChangeOtpScreen(
                             Text("Cancel")
                         }
                         TextButton(
-                            onClick = onResendClick,
+                            onClick = {
+                                if (uiState.isEmailChangeDeliveryUncertain) {
+                                    showUncertainResendDialog = true
+                                } else {
+                                    onResendClick()
+                                }
+                            },
                             enabled = uiState.emailChangeResendSeconds == 0 && !uiState.emailChangeOtpLoading,
                             modifier = Modifier.testTag("email_change_resend_button")
                         ) {
@@ -186,5 +215,33 @@ fun EmailChangeOtpScreen(
                 }
             }
         }
+    }
+
+    if (showUncertainResendDialog) {
+        AlertDialog(
+            onDismissRequest = { showUncertainResendDialog = false },
+            title = { Text("Request a new verification code?") },
+            text = {
+                Text(
+                    "Your previous email-change code may still be arriving. Check the newest email and use the currently valid 6-digit code before requesting another."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showUncertainResendDialog = false
+                        onResendClick()
+                    },
+                    modifier = Modifier.testTag("email_change_otp_confirm_resend_button")
+                ) {
+                    Text("Resend code")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showUncertainResendDialog = false }) {
+                    Text("Keep waiting")
+                }
+            }
+        )
     }
 }

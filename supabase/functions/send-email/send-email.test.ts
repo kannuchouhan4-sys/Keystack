@@ -4,7 +4,11 @@ import test from "node:test";
 import { pathToFileURL } from "node:url";
 import {
   CANONICAL_MESSAGE_VERSION,
+  DEFAULT_DOWNSTREAM_TIMEOUT_MS,
+  LIFECYCLE_DIAGNOSTIC_EVENT,
+  MAX_DOWNSTREAM_TIMEOUT_MS,
   MAX_WEBHOOK_BODY_BYTES,
+  MIN_DOWNSTREAM_TIMEOUT_MS,
   REJECTION_DIAGNOSTIC_EVENT,
   SIGNATURE_VERSION_HEADER,
   SUPPORTED_EMAIL_ACTIONS,
@@ -12,9 +16,11 @@ import {
   createInMemoryWebhookReplayGuard,
   createSendEmailHandler,
   normalizeSupabaseHookSecret,
+  resolveDownstreamTimeoutMs,
   verifyForwardingSignature,
   type ForwardingPayload,
   type ForwardingWirePayload,
+  type LifecycleDiagnosticLog,
   type RejectionDiagnosticLog,
   type SendEmailConfig,
   type WebhookHeaders,
@@ -1366,6 +1372,176 @@ test("invalid_otp logs only safe structural token metadata and never exposes OTP
       assert.equal(serialized.includes(forbidden), false, `${tc.name} leaked ${forbidden}`);
     }
   }
+});
+
+test("resolveDownstreamTimeoutMs clamps strictly inside Supabase 5s hook budget", () => {
+  assert.equal(DEFAULT_DOWNSTREAM_TIMEOUT_MS, 4_000);
+  assert.equal(MIN_DOWNSTREAM_TIMEOUT_MS, 1_000);
+  assert.equal(MAX_DOWNSTREAM_TIMEOUT_MS, 4_500);
+
+  assert.equal(resolveDownstreamTimeoutMs(undefined), 4_000);
+  assert.equal(resolveDownstreamTimeoutMs(""), 4_000);
+  assert.equal(resolveDownstreamTimeoutMs("not-a-number"), 4_000);
+  assert.equal(resolveDownstreamTimeoutMs("-100"), 4_000);
+  assert.equal(resolveDownstreamTimeoutMs(0), 4_000);
+  assert.equal(resolveDownstreamTimeoutMs(Number.NaN), 4_000);
+  assert.equal(resolveDownstreamTimeoutMs(Number.POSITIVE_INFINITY), 4_000);
+  assert.equal(resolveDownstreamTimeoutMs(500), 1_000);
+  assert.equal(resolveDownstreamTimeoutMs("900"), 1_000);
+  assert.equal(resolveDownstreamTimeoutMs("3500"), 3_500);
+  assert.equal(resolveDownstreamTimeoutMs(4_200), 4_200);
+  assert.equal(resolveDownstreamTimeoutMs(10_000), 4_500);
+  assert.equal(resolveDownstreamTimeoutMs("99999"), 4_500);
+});
+
+test("uncertain outcomes propagate uncertain:true in HTTP response and logs without leaking secrets", async () => {
+  const rejectionLogs: RejectionDiagnosticLog[] = [];
+  const lifecycleLogs: LifecycleDiagnosticLog[] = [];
+  const replayGuard = createInMemoryWebhookReplayGuard();
+  const sensitiveEmail = "uncertain.user@example.test";
+  const sensitiveOtp = "482913";
+
+  const handler = createSendEmailHandler({
+    getConfig: () => makeConfig({ downstreamTimeoutMs: 40 }),
+    createWebhookVerifier: createProductionStandardWebhookVerifier,
+    fetchFn: async (_input, init) => {
+      return await new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          const err = new Error("The operation was aborted.");
+          err.name = "AbortError";
+          reject(err);
+        });
+      });
+    },
+    nowMs: () => TEST_NOW_MS,
+    generateNonce: () => TEST_NONCE,
+    replayGuard,
+    logRejection: (e) => rejectionLogs.push(e),
+    logEvent: (e) => lifecycleLogs.push(e),
+  });
+
+  const firstRes = await handler(
+    makeSignedRequest(makePayload({ email: sensitiveEmail, token: sensitiveOtp }), {
+      id: "msg_m15_timeout",
+    }),
+  );
+  assert.equal(firstRes.status, 504);
+  const firstBody = (await firstRes.json()) as {
+    error: { code: string; message: string; uncertain?: boolean };
+  };
+  assert.equal(firstBody.error.code, "downstream_timeout");
+  assert.equal(firstBody.error.uncertain, true);
+
+  assert.equal(rejectionLogs.length, 1);
+  assert.deepEqual(rejectionLogs[0], {
+    event: REJECTION_DIAGNOSTIC_EVENT,
+    status: 504,
+    code: "downstream_timeout",
+    uncertain: true,
+  });
+
+  assert.deepEqual(
+    lifecycleLogs.map((e) => e.stage),
+    [
+      "hook_request_received",
+      "webhook_validated",
+      "mailer_request_started",
+      "downstream_timeout",
+      "delivery_uncertain",
+    ],
+  );
+  const serializedLogs = JSON.stringify({ rejectionLogs, lifecycleLogs });
+  for (const forbidden of [sensitiveEmail, sensitiveOtp, "msg_m15_timeout", TEST_HMAC_SECRET]) {
+    assert.equal(serializedLogs.includes(forbidden), false, `leaked ${forbidden}`);
+  }
+
+  // Subsequent retry hits replay guard with 409 webhook_uncertain and uncertain: true.
+  const retryRes = await handler(
+    makeSignedRequest(makePayload({ email: sensitiveEmail, token: sensitiveOtp }), {
+      id: "msg_m15_timeout",
+    }),
+  );
+  assert.equal(retryRes.status, 409);
+  const retryBody = (await retryRes.json()) as {
+    error: { code: string; uncertain?: boolean };
+  };
+  assert.equal(retryBody.error.code, "webhook_uncertain");
+  assert.equal(retryBody.error.uncertain, true);
+});
+
+test("TimeoutError DOMException-like object maps to 504 downstream_timeout with uncertain:true", async () => {
+  const handler = createSendEmailHandler({
+    getConfig: makeConfig,
+    createWebhookVerifier: createProductionStandardWebhookVerifier,
+    fetchFn: async () => {
+      throw { name: "TimeoutError" };
+    },
+    nowMs: () => TEST_NOW_MS,
+    generateNonce: () => TEST_NONCE,
+    replayGuard: createInMemoryWebhookReplayGuard(),
+  });
+
+  const res = await handler(makeSignedRequest(makePayload(), { id: "msg_m15_dom_timeout" }));
+  assert.equal(res.status, 504);
+  const body = (await res.json()) as { error: { code: string; uncertain?: boolean } };
+  assert.equal(body.error.code, "downstream_timeout");
+  assert.equal(body.error.uncertain, true);
+});
+
+test("definite pre-send 429 omits uncertain flag and throwing logEvent never alters response", async () => {
+  const logs: RejectionDiagnosticLog[] = [];
+  const handler = createSendEmailHandler({
+    getConfig: makeConfig,
+    createWebhookVerifier: createProductionStandardWebhookVerifier,
+    fetchFn: async () => new Response("rate limited", { status: 429 }),
+    nowMs: () => TEST_NOW_MS,
+    generateNonce: () => TEST_NONCE,
+    replayGuard: createInMemoryWebhookReplayGuard(),
+    logRejection: (entry) => logs.push(entry),
+    logEvent: () => {
+      throw new Error("lifecycle_logger_exploded");
+    },
+  });
+
+  const res = await handler(makeSignedRequest(makePayload(), { id: "msg_m15_429" }));
+  assert.equal(res.status, 502);
+  const body = (await res.json()) as { error: { code: string; uncertain?: boolean } };
+  assert.equal(body.error.code, "downstream_delivery_failed");
+  assert.equal("uncertain" in body.error, false);
+  assert.equal(logs.length, 1);
+  assert.equal("uncertain" in logs[0], false);
+});
+
+test("successful delivery emits safe non-sensitive lifecycle stages through delivery_confirmed", async () => {
+  const lifecycle: LifecycleDiagnosticLog[] = [];
+  const handler = createSendEmailHandler({
+    getConfig: makeConfig,
+    createWebhookVerifier: createProductionStandardWebhookVerifier,
+    fetchFn: okMailerFetch(),
+    nowMs: () => TEST_NOW_MS,
+    generateNonce: () => TEST_NONCE,
+    replayGuard: createInMemoryWebhookReplayGuard(),
+    logEvent: (entry) => lifecycle.push(entry),
+  });
+
+  const res = await handler(makeSignedRequest(makePayload(), { id: "msg_m15_ok_lifecycle" }));
+  assert.equal(res.status, 200);
+  assert.deepEqual(
+    lifecycle.map((e) => e.stage),
+    [
+      "hook_request_received",
+      "webhook_validated",
+      "mailer_request_started",
+      "mailer_response_received",
+      "delivery_confirmed",
+    ],
+  );
+  assert.ok(lifecycle.every((e) => e.event === LIFECYCLE_DIAGNOSTIC_EVENT));
+  assert.equal(lifecycle.find((e) => e.stage === "delivery_confirmed")?.status, 200);
+  const serialized = JSON.stringify(lifecycle);
+  assert.equal(serialized.includes(TEST_EMAIL), false);
+  assert.equal(serialized.includes(TEST_OTP), false);
+  assert.equal(serialized.includes("msg_m15_ok_lifecycle"), false);
 });
 
 

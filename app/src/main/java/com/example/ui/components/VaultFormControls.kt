@@ -42,6 +42,7 @@ import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.PersonOutline
+import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -308,11 +309,13 @@ fun VaultIntegrationBanner(
         if (banner != null) {
             val tint = when (banner.kind) {
                 IntegrationBannerKind.INFO -> MaterialTheme.colorScheme.primary
+                IntegrationBannerKind.WARNING -> VaultTheme.colors.warning
                 IntegrationBannerKind.ERROR -> VaultTheme.colors.error
                 IntegrationBannerKind.SUCCESS -> VaultTheme.colors.success
             }
             val icon = when (banner.kind) {
                 IntegrationBannerKind.INFO -> Icons.Outlined.Info
+                IntegrationBannerKind.WARNING -> Icons.Outlined.WarningAmber
                 IntegrationBannerKind.ERROR -> Icons.Outlined.ErrorOutline
                 IntegrationBannerKind.SUCCESS -> Icons.Outlined.CheckCircle
             }

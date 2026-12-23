@@ -1394,5 +1394,44 @@ test("runKeyStackRuntimeSelfTest skips without overwriting or deleting a pre-exi
   assert.equal(serialized.includes(TEST_HMAC_SECRET), false);
 });
 
+test("doPost bounds inline opportunistic cleanup of expired DELIVERED records on the hot path", async () => {
+  const expiredTs = TEST_BASE_SEC - 1_000_000;
+  const initialProps: Record<string, string> = {};
+  for (let i = 0; i < 15; i++) {
+    initialProps[`w:${i.toString(16).padStart(32, "0")}`] = JSON.stringify({
+      s: "DELIVERED",
+      t: expiredTs,
+      u: expiredTs,
+    });
+  }
+  const uncertainKey = `w:${"f".repeat(32)}`;
+  initialProps[uncertainKey] = JSON.stringify({
+    s: "UNCERTAIN",
+    t: expiredTs,
+    u: expiredTs,
+  });
+
+  let deletedInline = 0;
+  const env = createMockAppsScriptEnv({
+    initialProps,
+    onDeleteProperty: (key) => {
+      if (key.startsWith("w:")) deletedInline += 1;
+    },
+  });
+
+  const { event } = await makeSignedEvent({
+    webhookId: "msg_hotpath_cleanup_001",
+    nonce: nonceHex(991),
+    timestamp: TEST_BASE_SEC,
+    includeHeaders: false,
+  });
+  const res = env.parseOutput(env.api.doPost(event));
+  assert.deepEqual(res, { ok: true });
+  assert.equal(env.sentMails.length, 1);
+  assert.equal(deletedInline, 5);
+  assert.equal(env.store.has(uncertainKey), true);
+});
+
+
 
 

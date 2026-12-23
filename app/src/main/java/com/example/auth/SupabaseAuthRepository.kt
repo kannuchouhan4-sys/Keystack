@@ -116,9 +116,19 @@ class SupabaseAuthRepository(
                     )
                 }
                 is AuthResult.Failure -> {
-                    if (response.error.kind == AuthErrorKind.RATE_LIMITED) {
-                        val wait = (response.error.retryAfterSeconds ?: config.defaultResendCooldownSeconds).coerceAtLeast(1)
-                        cooldownUntilEpochSeconds = nowEpochSeconds() + wait
+                    when (response.error.kind) {
+                        AuthErrorKind.RATE_LIMITED -> {
+                            response.error.retryAfterSeconds?.takeIf { it > 0 }?.let { wait ->
+                                cooldownUntilEpochSeconds = nowEpochSeconds() + wait
+                            }
+                        }
+                        AuthErrorKind.DELIVERY_UNCERTAIN -> {
+                            logger.logEvent(
+                                "otp_request_uncertain",
+                                RedactingAuthLogFilter.redact("mode=${mode.name}, uncertain=true")
+                            )
+                        }
+                        else -> Unit
                     }
                     logger.logEvent(
                         "otp_request_failure",
@@ -530,9 +540,16 @@ class SupabaseAuthRepository(
                     )
                 }
                 is AuthResult.Failure -> {
-                    if (response.error.kind == AuthErrorKind.RATE_LIMITED) {
-                        val wait = (response.error.retryAfterSeconds ?: config.defaultResendCooldownSeconds).coerceAtLeast(1)
-                        cooldownUntilEpochSeconds = nowEpochSeconds() + wait
+                    when (response.error.kind) {
+                        AuthErrorKind.RATE_LIMITED -> {
+                            response.error.retryAfterSeconds?.takeIf { it > 0 }?.let { wait ->
+                                cooldownUntilEpochSeconds = nowEpochSeconds() + wait
+                            }
+                        }
+                        AuthErrorKind.DELIVERY_UNCERTAIN -> {
+                            logger.logEvent("email_change_request_uncertain", "uncertain=true")
+                        }
+                        else -> Unit
                     }
                     logger.logEvent("email_change_request_failure", "kind=${response.error.kind.name}")
                     response
@@ -707,6 +724,7 @@ class SupabaseAuthRepository(
             is AuthResult.Success -> OtpDispatchResult.Dispatched
             is AuthResult.Failure -> when (result.error.kind) {
                 AuthErrorKind.NOT_CONFIGURED -> OtpDispatchResult.NotConfigured(result.error.message)
+                AuthErrorKind.DELIVERY_UNCERTAIN -> OtpDispatchResult.Failure(result.error.message)
                 else -> OtpDispatchResult.Failure(result.error.message)
             }
         }

@@ -26,11 +26,17 @@ import androidx.compose.material.icons.outlined.BrightnessAuto
 import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.Email
 import androidx.compose.material.icons.outlined.LightMode
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalFocusManager
@@ -72,11 +78,13 @@ fun LoginEmailScreen(
     onEmailChange: (String) -> Unit,
     onTermsAcceptedChange: (Boolean) -> Unit = {},
     onSendCodeClick: () -> Unit,
+    onContinueToOtpClick: () -> Unit = {},
     onSwitchModeClick: () -> Unit = {},
     onBackClick: () -> Unit
 ) {
     val focusManager = LocalFocusManager.current
     val isRegister = uiState.activeMode == AuthOtpMode.REGISTER
+    var showUncertainResendDialog by remember { mutableStateOf(false) }
     val themeIcon = when (themeMode) {
         AppThemeMode.DARK -> Icons.Outlined.DarkMode
         AppThemeMode.LIGHT -> Icons.Outlined.LightMode
@@ -211,14 +219,22 @@ fun LoginEmailScreen(
                     Spacer(modifier = Modifier.height(VaultSpacing.Lg))
 
                     VaultButton(
-                        text = if (isRegister) "Send Signup Code" else "Send Sign-In Code",
+                        text = when {
+                            uiState.isOtpDeliveryUncertain -> "Request Another Code"
+                            isRegister -> "Send Signup Code"
+                            else -> "Send Sign-In Code"
+                        },
                         loading = uiState.emailLoading,
-                        enabled = !uiState.emailLoading,
+                        enabled = !uiState.emailLoading && uiState.resendSecondsRemaining == 0,
                         onClick = {
                             focusManager.clearFocus()
-                            onSendCodeClick()
+                            if (uiState.isOtpDeliveryUncertain) {
+                                showUncertainResendDialog = true
+                            } else {
+                                onSendCodeClick()
+                            }
                         },
-                        showArrow = true,
+                        showArrow = !uiState.isOtpDeliveryUncertain,
                         modifier = Modifier.testTag(
                             if (isRegister) "register_send_code_button" else "login_send_code_button"
                         )
@@ -233,6 +249,29 @@ fun LoginEmailScreen(
                         Column {
                             Spacer(modifier = Modifier.height(VaultSpacing.Md))
                             VaultIntegrationBanner(banner = uiState.emailBanner)
+                        }
+                    }
+
+                    AnimatedVisibility(
+                        visible = uiState.isOtpDeliveryUncertain,
+                        enter = VaultMotion.bannerEnter(reducedMotionBanner),
+                        exit = VaultMotion.bannerExit(reducedMotionBanner)
+                    ) {
+                        Column {
+                            Spacer(modifier = Modifier.height(VaultSpacing.Sm))
+                            OutlinedButton(
+                                onClick = {
+                                    focusManager.clearFocus()
+                                    onContinueToOtpClick()
+                                },
+                                enabled = !uiState.emailLoading,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("login_enter_otp_manually_button")
+                            ) {
+                                Text("I received a code — Enter code")
+                            }
                         }
                     }
 
@@ -270,5 +309,38 @@ fun LoginEmailScreen(
                 }
             }
         }
+    }
+
+    if (showUncertainResendDialog) {
+        AlertDialog(
+            onDismissRequest = { showUncertainResendDialog = false },
+            title = { Text("Request another code?") },
+            text = {
+                Text(
+                    "Your previous request may still be arriving. Check your inbox and spam folder first. Requesting another code may replace the earlier one."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showUncertainResendDialog = false
+                        onSendCodeClick()
+                    },
+                    modifier = Modifier.testTag("confirm_uncertain_resend_button")
+                ) {
+                    Text("Request new code")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showUncertainResendDialog = false
+                        onContinueToOtpClick()
+                    }
+                ) {
+                    Text("Enter code")
+                }
+            }
+        )
     }
 }

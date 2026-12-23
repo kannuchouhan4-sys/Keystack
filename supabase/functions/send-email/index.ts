@@ -1,11 +1,12 @@
 import { Webhook } from "standardwebhooks";
 import {
-  DEFAULT_DOWNSTREAM_TIMEOUT_MS,
   DEFAULT_IN_FLIGHT_LEASE_SECONDS,
   DEFAULT_REPLAY_TTL_SECONDS,
   WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS,
   createInMemoryWebhookReplayGuard,
   createSendEmailHandler,
+  resolveDownstreamTimeoutMs,
+  type LifecycleDiagnosticLog,
   type RejectionDiagnosticLog,
   type WebhookHeaders,
 } from "./core.ts";
@@ -24,7 +25,9 @@ const handler = createSendEmailHandler({
     webhookSecret: Deno.env.get("SEND_EMAIL_HOOK_SECRET") ?? "",
     mailerUrl: Deno.env.get("KEYSTACK_MAILER_URL") ?? "",
     mailerHmacSecret: Deno.env.get("KEYSTACK_MAILER_HMAC_SECRET") ?? "",
-    downstreamTimeoutMs: DEFAULT_DOWNSTREAM_TIMEOUT_MS,
+    downstreamTimeoutMs: resolveDownstreamTimeoutMs(
+      Deno.env.get("KEYSTACK_DOWNSTREAM_TIMEOUT_MS"),
+    ),
     timestampToleranceSeconds: WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS,
   }),
   createWebhookVerifier: (base64HookSecret: string) => {
@@ -39,6 +42,9 @@ const handler = createSendEmailHandler({
   replayGuard,
   logRejection: (entry: RejectionDiagnosticLog) => {
     console.warn(JSON.stringify(entry));
+  },
+  logEvent: (entry: LifecycleDiagnosticLog) => {
+    console.log(JSON.stringify(entry));
   },
 });
 

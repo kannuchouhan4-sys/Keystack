@@ -22,7 +22,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
-enum class IntegrationBannerKind { INFO, ERROR, SUCCESS }
+enum class IntegrationBannerKind { INFO, WARNING, ERROR, SUCCESS }
 
 data class IntegrationBanner(
     val message: String,

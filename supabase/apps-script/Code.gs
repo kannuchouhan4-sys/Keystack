@@ -43,6 +43,7 @@ var KEYSTACK_DEFAULT_TIMESTAMP_TOLERANCE_SEC_ = 300;
 var KEYSTACK_DEFAULT_LOCK_TIMEOUT_MS_ = 2500;
 var KEYSTACK_DEFAULT_DELIVERED_RETENTION_SEC_ = 604800; // 7 days
 var KEYSTACK_DEFAULT_MAX_TRACKED_PROPERTIES_ = 2500;
+var KEYSTACK_MAX_INLINE_CLEANUP_ = 5;
 
 // Conservative defaults sized for personal consumer Gmail quotas (~100 emails/day).
 // Override via optional Script Properties if using a Google Workspace account.
@@ -1267,21 +1268,8 @@ function reserveDelivery_(props, config, webhookKey, nonceKey, recipientKey, now
   try {
     var all = props.getProperties();
 
-    // 1. Opportunistic safe cleanup (NEVER touches RESERVED, SENDING, UNCERTAIN, or corrupt
-    //    records; executes before any reservation write starts).
-    var expiredKeys = findExpiredSafeKeys_(
-      all,
-      nowSeconds,
-      config.deliveredRetentionSeconds,
-      config.timestampToleranceSeconds
-    );
-    var activeKeyCount = Object.keys(all).length - expiredKeys.length;
-    for (var i = 0; i < expiredKeys.length; i++) {
-      props.deleteProperty(expiredKeys[i]);
-      delete all[expiredKeys[i]];
-    }
-
-    // 2. Durable webhook_id deduplication.
+    // 1. Durable webhook_id deduplication (checked before any opportunistic cleanup so
+    //    duplicate/rejected requests never pay hot-path ScriptProperties delete latency).
     if (hasOwn_(all, webhookKey)) {
       var existing = parseWebhookRecord_(all[webhookKey]);
       if (!existing) {
@@ -1354,10 +1342,31 @@ function reserveDelivery_(props, config, webhookKey, nonceKey, recipientKey, now
     }
 
     // 7. Fail-closed bounded storage check (never evicts active, UNCERTAIN, or corrupt records).
+    var expiredKeys = findExpiredSafeKeys_(
+      all,
+      nowSeconds,
+      config.deliveredRetentionSeconds,
+      config.timestampToleranceSeconds
+    );
+    var totalKeyCount = Object.keys(all).length;
+    var activeKeyCount = totalKeyCount - expiredKeys.length;
     var newKeysNeeded = 2 + (hasOwn_(all, recipientKey) ? 0 : 1) +
       (hasOwn_(all, KEYSTACK_GLOBAL_RATE_KEY_) ? 0 : 1);
     if (activeKeyCount + newKeysNeeded > config.maxTrackedProperties) {
       return { ok: false, error: "storage_capacity_reached", uncertain: false };
+    }
+
+    // Bound opportunistic inline cleanup on the OTP hot path so ScriptProperties delete RPCs
+    // cannot push delivery past Supabase's 5-second HTTP Hook deadline. Bulk pruning belongs in
+    // `cleanupExpiredRecords()`.
+    var neededForCapacity = Math.max(0, totalKeyCount + newKeysNeeded - config.maxTrackedProperties);
+    var inlineCleanupLimit = Math.min(
+      expiredKeys.length,
+      Math.max(KEYSTACK_MAX_INLINE_CLEANUP_, neededForCapacity)
+    );
+    for (var i = 0; i < inlineCleanupLimit; i++) {
+      props.deleteProperty(expiredKeys[i]);
+      delete all[expiredKeys[i]];
     }
 
     // 8. Record RESERVED atomically with burned nonce and updated throttling buckets.

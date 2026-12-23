@@ -48,6 +48,7 @@ enum class AuthErrorKind {
     RATE_LIMITED,
     ACCOUNT_NOT_AVAILABLE,
     NETWORK_UNAVAILABLE,
+    DELIVERY_UNCERTAIN,
     SERVICE_UNAVAILABLE,
     SESSION_EXPIRED,
     REFRESH_FAILED,
@@ -56,11 +57,41 @@ enum class AuthErrorKind {
     UNKNOWN
 }
 
+object AuthMessages {
+    const val DELIVERY_UNCERTAIN =
+        "We couldn't confirm whether your verification code was sent. Please check your email. If you received the code, enter it below."
+    const val DELIVERY_UNCERTAIN_OTP_HINT =
+        "We couldn't confirm whether your verification code was sent. Please check your email. If you received the code, enter it below."
+    const val RATE_LIMITED_UNKNOWN_DURATION =
+        "Too many attempts. Please wait a moment before requesting another code."
+}
+
 data class AuthError(
     val kind: AuthErrorKind,
     val message: String,
-    val retryAfterSeconds: Int? = null
+    val retryAfterSeconds: Int? = null,
+    val uncertain: Boolean = false
 )
+
+/**
+ * Explicit lifecycle state machine for email OTP request and verification flows.
+ * Prevents conflating ambiguous delivery timeouts with confirmed failures or successful dispatch.
+ */
+sealed interface OtpDeliveryState {
+    data object Idle : OtpDeliveryState
+    data object RequestingOtp : OtpDeliveryState
+    data class OtpSent(val maskedEmail: String, val cooldownSeconds: Int) : OtpDeliveryState
+    data class DeliveryUncertain(val maskedEmail: String, val message: String) : OtpDeliveryState
+    data class RequestFailed(val message: String, val kind: AuthErrorKind) : OtpDeliveryState
+    data class RateLimited(val message: String, val retryAfterSeconds: Int?) : OtpDeliveryState
+    data object VerifyingOtp : OtpDeliveryState
+    data class VerificationFailed(
+        val message: String,
+        val kind: AuthErrorKind,
+        val wasDeliveryUncertain: Boolean = false
+    ) : OtpDeliveryState
+    data class Authenticated(val user: AuthAccountUser) : OtpDeliveryState
+}
 
 sealed interface AuthResult<out T> {
     data class Success<T>(val value: T) : AuthResult<T>

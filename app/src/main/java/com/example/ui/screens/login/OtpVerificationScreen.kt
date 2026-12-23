@@ -34,6 +34,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.MarkEmailRead
 import androidx.compose.material.icons.outlined.Schedule
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -42,7 +43,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -96,6 +99,7 @@ fun OtpVerificationScreen(
     onChangeEmailClick: () -> Unit
 ) {
     val requesters = remember { List(6) { FocusRequester() } }
+    var showUncertainResendDialog by remember { mutableStateOf(false) }
     val displayMaskedEmail = remember(uiState.maskedEmail, uiState.email) {
         uiState.maskedEmail.ifBlank { SupabaseAuthConfig.maskEmail(uiState.email) }
     }
@@ -153,7 +157,11 @@ fun OtpVerificationScreen(
                     )
                     Spacer(modifier = Modifier.height(VaultSpacing.Xs))
                     Text(
-                        text = "Enter the 6-digit verification code sent to:",
+                        text = if (uiState.isOtpDeliveryUncertain) {
+                            "Verification code requested for:"
+                        } else {
+                            "Enter the 6-digit verification code sent to:"
+                        },
                         style = MaterialTheme.typography.bodyLarge,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -167,9 +175,23 @@ fun OtpVerificationScreen(
                         )
                     }
 
+                    val reducedMotion = VaultTheme.isReducedMotion
+                    AnimatedVisibility(
+                        visible = uiState.otpBanner != null,
+                        enter = VaultMotion.bannerEnter(reducedMotion),
+                        exit = VaultMotion.bannerExit(reducedMotion)
+                    ) {
+                        Column {
+                            Spacer(modifier = Modifier.height(VaultSpacing.Md))
+                            VaultIntegrationBanner(
+                                banner = uiState.otpBanner,
+                                modifier = Modifier.testTag("otp_status_banner")
+                            )
+                        }
+                    }
+
                     Spacer(modifier = Modifier.height(VaultSpacing.Xl))
 
-                    val reducedMotion = VaultTheme.isReducedMotion
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -347,7 +369,13 @@ fun OtpVerificationScreen(
                             Text("Change email", color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         TextButton(
-                            onClick = onResendClick,
+                            onClick = {
+                                if (uiState.isOtpDeliveryUncertain) {
+                                    showUncertainResendDialog = true
+                                } else {
+                                    onResendClick()
+                                }
+                            },
                             enabled = uiState.resendSecondsRemaining == 0 && !uiState.otpLoading,
                             modifier = Modifier.testTag("otp_resend_button")
                         ) {
@@ -375,12 +403,36 @@ fun OtpVerificationScreen(
                         }
                     }
 
-                    if (uiState.otpBanner != null) {
-                        Spacer(modifier = Modifier.height(VaultSpacing.Sm))
-                        VaultIntegrationBanner(banner = uiState.otpBanner)
-                    }
                 }
             }
         }
+    }
+
+    if (showUncertainResendDialog) {
+        AlertDialog(
+            onDismissRequest = { showUncertainResendDialog = false },
+            title = { Text("Request a new verification code?") },
+            text = {
+                Text(
+                    "Your previous code may still be arriving. Check the newest email and use the currently valid 6-digit code before requesting another."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showUncertainResendDialog = false
+                        onResendClick()
+                    },
+                    modifier = Modifier.testTag("otp_confirm_uncertain_resend_button")
+                ) {
+                    Text("Resend code")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showUncertainResendDialog = false }) {
+                    Text("Keep waiting")
+                }
+            }
+        )
     }
 }

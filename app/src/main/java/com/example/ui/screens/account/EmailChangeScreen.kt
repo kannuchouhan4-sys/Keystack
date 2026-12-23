@@ -1,5 +1,7 @@
 package com.example.ui.screens.account
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -17,9 +19,16 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Email
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalFocusManager
@@ -33,7 +42,9 @@ import com.example.ui.components.VaultGlassSurface
 import com.example.ui.components.VaultIntegrationBanner
 import com.example.ui.components.VaultTextField
 import com.example.ui.components.VaultTopBar
+import com.example.ui.theme.VaultMotion
 import com.example.ui.theme.VaultSpacing
+import com.example.ui.theme.VaultTheme
 import com.example.viewmodel.AuthUiState
 
 /**
@@ -45,10 +56,13 @@ fun EmailChangeScreen(
     uiState: AuthUiState,
     onNewEmailChange: (String) -> Unit,
     onSendCodeClick: () -> Unit,
+    onContinueToOtpClick: () -> Unit = {},
     onBackClick: () -> Unit
 ) {
     val focusManager = LocalFocusManager.current
     val currentEmail = uiState.authenticatedUser?.email.orEmpty()
+    val reducedMotion = VaultTheme.isReducedMotion
+    var showUncertainResendDialog by remember { mutableStateOf(false) }
 
     VaultBackground {
         Column(
@@ -79,6 +93,7 @@ fun EmailChangeScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .widthIn(max = 520.dp)
+                        .animateContentSize()
                 ) {
                     Text(
                         text = "Update account email",
@@ -98,12 +113,18 @@ fun EmailChangeScreen(
 
                     Spacer(modifier = Modifier.height(VaultSpacing.Lg))
 
-                    uiState.emailChangeBanner?.let { banner ->
-                        VaultIntegrationBanner(
-                            banner = banner,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Spacer(modifier = Modifier.height(VaultSpacing.Md))
+                    AnimatedVisibility(
+                        visible = uiState.emailChangeBanner != null,
+                        enter = VaultMotion.bannerEnter(reducedMotion),
+                        exit = VaultMotion.bannerExit(reducedMotion)
+                    ) {
+                        Column {
+                            VaultIntegrationBanner(
+                                banner = uiState.emailChangeBanner,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Spacer(modifier = Modifier.height(VaultSpacing.Md))
+                        }
                     }
 
                     VaultTextField(
@@ -132,18 +153,85 @@ fun EmailChangeScreen(
                     Spacer(modifier = Modifier.height(VaultSpacing.Lg))
 
                     VaultButton(
-                        text = if (uiState.emailChangeLoading) "Sending Code..." else "Send Verification Code",
+                        text = when {
+                            uiState.emailChangeLoading -> "Sending Code..."
+                            uiState.isEmailChangeDeliveryUncertain -> "Request Another Code"
+                            else -> "Send Verification Code"
+                        },
+                        loading = uiState.emailChangeLoading,
                         onClick = {
                             focusManager.clearFocus()
-                            onSendCodeClick()
+                            if (uiState.isEmailChangeDeliveryUncertain) {
+                                showUncertainResendDialog = true
+                            } else {
+                                onSendCodeClick()
+                            }
                         },
-                        enabled = !uiState.emailChangeLoading && uiState.pendingEmailChange.isNotBlank(),
+                        enabled = !uiState.emailChangeLoading &&
+                            uiState.pendingEmailChange.isNotBlank() &&
+                            uiState.emailChangeResendSeconds == 0,
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("email_change_send_button")
                     )
+
+                    AnimatedVisibility(
+                        visible = uiState.isEmailChangeDeliveryUncertain,
+                        enter = VaultMotion.bannerEnter(reducedMotion),
+                        exit = VaultMotion.bannerExit(reducedMotion)
+                    ) {
+                        Column {
+                            Spacer(modifier = Modifier.height(VaultSpacing.Sm))
+                            OutlinedButton(
+                                onClick = {
+                                    focusManager.clearFocus()
+                                    onContinueToOtpClick()
+                                },
+                                enabled = !uiState.emailChangeLoading,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("email_change_enter_otp_manually_button")
+                            ) {
+                                Text("I received a code — Enter code")
+                            }
+                        }
+                    }
                 }
             }
         }
+    }
+
+    if (showUncertainResendDialog) {
+        AlertDialog(
+            onDismissRequest = { showUncertainResendDialog = false },
+            title = { Text("Request another code?") },
+            text = {
+                Text(
+                    "Your previous email-change code may still be arriving. Check your inbox and spam folder before requesting another."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showUncertainResendDialog = false
+                        onSendCodeClick()
+                    },
+                    modifier = Modifier.testTag("email_change_confirm_uncertain_resend_button")
+                ) {
+                    Text("Request new code")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showUncertainResendDialog = false
+                        onContinueToOtpClick()
+                    }
+                ) {
+                    Text("Enter code")
+                }
+            }
+        )
     }
 }

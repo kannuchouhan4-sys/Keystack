@@ -1,6 +1,8 @@
 package com.example.auth
 
+import java.io.EOFException
 import java.io.IOException
+import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -62,7 +64,7 @@ class OkHttpSupabaseAuthApiClient(
                 .post(bodyJson.toRequestBody(JSON_MEDIA_TYPE))
                 .build()
 
-            executeCall(request) { code, _, retryAfter ->
+            executeCall(request, isOtpRequestCall = true) { code, _, retryAfter ->
                 if (code in 200..299) {
                     AuthResult.Success(retryAfter)
                 } else {
@@ -150,7 +152,7 @@ class OkHttpSupabaseAuthApiClient(
                 .put(bodyJson.toRequestBody(JSON_MEDIA_TYPE))
                 .build()
 
-            executeCall(request) { code, _, retryAfter ->
+            executeCall(request, isOtpRequestCall = true) { code, _, retryAfter ->
                 if (code in 200..299) {
                     AuthResult.Success(retryAfter)
                 } else {
@@ -209,6 +211,7 @@ class OkHttpSupabaseAuthApiClient(
         request: Request,
         isRefreshCall: Boolean = false,
         isOtpVerifyCall: Boolean = false,
+        isOtpRequestCall: Boolean = false,
         onSuccessCandidate: (code: Int, body: String, retryAfterSeconds: Int?) -> AuthResult<T>?
     ): AuthResult<T> {
         return try {
@@ -216,11 +219,58 @@ class OkHttpSupabaseAuthApiClient(
                 val code = response.code
                 val body = response.body?.string().orEmpty()
                 val retryAfter = response.header("Retry-After")?.trim()?.toIntOrNull()
+                    ?.takeIf { it > 0 }
                 onSuccessCandidate(code, body, retryAfter)?.let { return it }
-                AuthResult.Failure(mapHttpError(code, body, retryAfter, isRefreshCall, isOtpVerifyCall))
+                AuthResult.Failure(
+                    mapHttpError(
+                        statusCode = code,
+                        rawBody = body,
+                        retryAfterHeader = retryAfter,
+                        isRefreshCall = isRefreshCall,
+                        isOtpVerifyCall = isOtpVerifyCall,
+                        isOtpRequestCall = isOtpRequestCall
+                    )
+                )
             }
         } catch (ce: CancellationException) {
             throw ce
+        } catch (_: SocketTimeoutException) {
+            // A read/socket timeout after sending an OTP request means GoTrue or the Send Email
+            // Hook may still finish delivering the email. Surface delivery uncertainty instead of
+            // inviting blind retries.
+            if (isOtpRequestCall) {
+                AuthResult.Failure(
+                    AuthError(
+                        kind = AuthErrorKind.DELIVERY_UNCERTAIN,
+                        message = AuthMessages.DELIVERY_UNCERTAIN,
+                        uncertain = true
+                    )
+                )
+            } else {
+                AuthResult.Failure(
+                    AuthError(
+                        kind = AuthErrorKind.NETWORK_UNAVAILABLE,
+                        message = "The request timed out. Check your connection and try again."
+                    )
+                )
+            }
+        } catch (_: EOFException) {
+            if (isOtpRequestCall) {
+                AuthResult.Failure(
+                    AuthError(
+                        kind = AuthErrorKind.DELIVERY_UNCERTAIN,
+                        message = AuthMessages.DELIVERY_UNCERTAIN,
+                        uncertain = true
+                    )
+                )
+            } else {
+                AuthResult.Failure(
+                    AuthError(
+                        kind = AuthErrorKind.NETWORK_UNAVAILABLE,
+                        message = "Unable to reach the authentication service. Check your connection and try again."
+                    )
+                )
+            }
         } catch (_: IOException) {
             AuthResult.Failure(
                 AuthError(
@@ -297,16 +347,23 @@ class OkHttpSupabaseAuthApiClient(
         rawBody: String,
         retryAfterHeader: Int?,
         isRefreshCall: Boolean,
-        isOtpVerifyCall: Boolean
+        isOtpVerifyCall: Boolean,
+        isOtpRequestCall: Boolean = false
     ): AuthError {
         val parsed = runCatching { JSONObject(rawBody) }.getOrNull()
+        val nestedError = parsed?.optJSONObject("error")
         val errorCode = parsed?.optString("error_code", "").orEmpty()
             .ifBlank { parsed?.optString("code", "").orEmpty() }
+            .ifBlank { nestedError?.optString("code", "").orEmpty() }
             .lowercase()
         val rawMsg = parsed?.optString("msg", "").orEmpty()
             .ifBlank { parsed?.optString("message", "").orEmpty() }
             .ifBlank { parsed?.optString("error_description", "").orEmpty() }
+            .ifBlank { nestedError?.optString("message", "").orEmpty() }
             .lowercase()
+        val isExplicitlyUncertain =
+            (parsed?.has("uncertain") == true && parsed.optBoolean("uncertain", false)) ||
+                (nestedError?.has("uncertain") == true && nestedError.optBoolean("uncertain", false))
 
         if (isRefreshCall && statusCode in listOf(400, 401, 403)) {
             return AuthError(
@@ -315,14 +372,58 @@ class OkHttpSupabaseAuthApiClient(
             )
         }
 
+        val hasDefiniteHook4xx = DEFINITE_HOOK_4XX_REGEX.containsMatchIn(rawMsg)
+        val hasUncertainHookStatus = UNCERTAIN_HOOK_STATUS_REGEX.containsMatchIn(rawMsg)
+        val isAmbiguous500 = statusCode == 500 &&
+            !hasDefiniteHook4xx &&
+            !errorCode.contains("misconfig") &&
+            !rawMsg.contains("not configured") &&
+            !rawMsg.contains("database") &&
+            (rawMsg.isBlank() ||
+                rawMsg.contains("internal server error") ||
+                rawMsg.contains("unexpected failure") ||
+                rawMsg.contains("error running hook") ||
+                rawMsg.contains("error sending"))
+
+        val isUncertainOtpOutcome = isOtpRequestCall && !hasDefiniteHook4xx && (
+            isExplicitlyUncertain ||
+                statusCode == 408 ||
+                statusCode == 502 ||
+                statusCode == 504 ||
+                errorCode in UNCERTAIN_DELIVERY_CODES ||
+                hasUncertainHookStatus ||
+                isAmbiguous500 ||
+                rawMsg.contains("maximum time") ||
+                rawMsg.contains("failed to reach hook") ||
+                rawMsg.contains("failed to make request to hook") ||
+                rawMsg.contains("timed out") ||
+                rawMsg.contains("timeout") ||
+                rawMsg.contains("bad gateway") ||
+                rawMsg.contains("gateway timeout") ||
+                rawMsg.contains("outcome is uncertain")
+            )
+
         return when {
             statusCode == 429 || errorCode.contains("rate_limit") || rawMsg.contains("rate limit") ||
                 rawMsg.contains("security purposes") || rawMsg.contains("after ") -> {
-                val seconds = retryAfterHeader ?: extractSecondsHint(rawMsg) ?: config.defaultResendCooldownSeconds
+                // Only report a countdown when the server actually provided one. Never invent a retry duration.
+                val seconds = retryAfterHeader?.takeIf { it > 0 } ?: extractSecondsHint(rawMsg)
+                val message = if (seconds != null) {
+                    "Too many attempts. Please wait ${seconds}s before requesting another code."
+                } else {
+                    AuthMessages.RATE_LIMITED_UNKNOWN_DURATION
+                }
                 AuthError(
                     kind = AuthErrorKind.RATE_LIMITED,
-                    message = "Too many attempts. Please wait ${seconds}s before requesting another code.",
+                    message = message,
                     retryAfterSeconds = seconds
+                )
+            }
+            isUncertainOtpOutcome -> {
+                AuthError(
+                    kind = AuthErrorKind.DELIVERY_UNCERTAIN,
+                    message = AuthMessages.DELIVERY_UNCERTAIN,
+                    uncertain = true
                 )
             }
             errorCode == "otp_expired" || rawMsg.contains("expired") -> {
@@ -392,5 +493,22 @@ class OkHttpSupabaseAuthApiClient(
 
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private val DEFINITE_HOOK_4XX_REGEX =
+            Regex("status code returned from hook:\\s*4(?!08\\b|09\\b)\\d\\d")
+        private val UNCERTAIN_HOOK_STATUS_REGEX =
+            Regex("status code returned from hook:\\s*(?:5\\d\\d|408|409)")
+        private val UNCERTAIN_DELIVERY_CODES = setOf(
+            "downstream_timeout",
+            "downstream_network_error",
+            "downstream_invalid_response",
+            "downstream_delivery_unconfirmed",
+            "downstream_redirect_rejected",
+            "webhook_uncertain",
+            "webhook_in_progress",
+            "mail_delivery_uncertain",
+            "hook_timeout",
+            "gateway_timeout",
+            "bad_gateway"
+        )
     }
 }

@@ -559,6 +559,10 @@ fun AppNavigation(
                         }
                     )
                 },
+                onContinueToOtpClick = {
+                    authViewModel.prepareManualOtpEntry()
+                    navController.navigate(AppRoutes.OTP_VERIFICATION) { launchSingleTop = true }
+                },
                 onSwitchModeClick = {
                     authViewModel.startFlow(AuthOtpMode.LOGIN)
                     navController.navigate(AppRoutes.LOGIN_EMAIL) {
@@ -588,6 +592,10 @@ fun AppNavigation(
                             navController.navigate(AppRoutes.OTP_VERIFICATION) { launchSingleTop = true }
                         }
                     )
+                },
+                onContinueToOtpClick = {
+                    authViewModel.prepareManualOtpEntry()
+                    navController.navigate(AppRoutes.OTP_VERIFICATION) { launchSingleTop = true }
                 },
                 onSwitchModeClick = {
                     authViewModel.startFlow(AuthOtpMode.REGISTER)
@@ -1219,6 +1227,10 @@ fun AppNavigation(
                             navController.navigate(AppRoutes.EMAIL_CHANGE_OTP) { launchSingleTop = true }
                         }
                     )
+                },
+                onContinueToOtpClick = {
+                    authViewModel.prepareManualEmailChangeOtpEntry()
+                    navController.navigate(AppRoutes.EMAIL_CHANGE_OTP) { launchSingleTop = true }
                 },
                 onBackClick = {
                     authViewModel.clearEmailChangeState()
