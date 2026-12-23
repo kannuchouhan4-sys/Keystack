@@ -105,10 +105,33 @@ export interface WebhookReplayGuard {
   release(webhookId: string): void;
 }
 
+export type SafeTokenType =
+  | "string"
+  | "null"
+  | "undefined"
+  | "number"
+  | "boolean"
+  | "array"
+  | "object"
+  | "other";
+
+export interface OtpRejectionDiagnostics {
+  token_present: boolean;
+  token_type: SafeTokenType;
+  token_length: number | null;
+  token_is_six_ascii_digits: boolean;
+  email_action_type: SupportedEmailAction;
+}
+
 export interface RejectionDiagnosticLog {
   event: typeof REJECTION_DIAGNOSTIC_EVENT;
   status: number;
   code: string;
+  token_present?: boolean;
+  token_type?: SafeTokenType;
+  token_length?: number | null;
+  token_is_six_ascii_digits?: boolean;
+  email_action_type?: SupportedEmailAction;
 }
 
 export interface SendEmailHandlerDeps {
@@ -151,7 +174,13 @@ export interface SignedForwardingRequest {
 
 export type ValidationResult<T> =
   | { ok: true; value: T }
-  | { ok: false; status: number; code: string; message: string };
+  | {
+      ok: false;
+      status: number;
+      code: string;
+      message: string;
+      diagnostics?: OtpRejectionDiagnostics;
+    };
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8", { fatal: true });
@@ -342,6 +371,57 @@ export interface ValidatedWebhookEvent {
   action: SupportedEmailAction;
 }
 
+const SAFE_TOKEN_TYPES: ReadonlySet<string> = new Set([
+  "string",
+  "null",
+  "undefined",
+  "number",
+  "boolean",
+  "array",
+  "object",
+  "other",
+]);
+
+function classifyTokenType(value: unknown): SafeTokenType {
+  if (value === null) return "null";
+  if (Array.isArray(value)) return "array";
+  switch (typeof value) {
+    case "string":
+      return "string";
+    case "undefined":
+      return "undefined";
+    case "number":
+      return "number";
+    case "boolean":
+      return "boolean";
+    case "object":
+      return "object";
+    default:
+      return "other";
+  }
+}
+
+function buildOtpRejectionDiagnostics(
+  emailData: Record<string, unknown>,
+  action: SupportedEmailAction,
+): OtpRejectionDiagnostics {
+  const hasTokenKey = Object.prototype.hasOwnProperty.call(emailData, "token");
+  const rawToken = hasTokenKey ? emailData.token : undefined;
+  const tokenPresent = hasTokenKey && rawToken !== undefined && rawToken !== null;
+  const tokenType = classifyTokenType(rawToken);
+  const tokenLength = typeof rawToken === "string" ? rawToken.length : null;
+  const tokenIsSixAsciiDigits =
+    typeof rawToken === "string" && NUMERIC_OTP_REGEX.test(rawToken);
+
+  return {
+    token_present: tokenPresent,
+    token_type: tokenType,
+    token_length: tokenLength,
+    token_is_six_ascii_digits: tokenIsSixAsciiDigits,
+    email_action_type: action,
+  };
+}
+
 export function extractAndValidateEvent(parsed: unknown): ValidationResult<ValidatedWebhookEvent> {
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
     return {
@@ -404,6 +484,7 @@ export function extractAndValidateEvent(parsed: unknown): ValidationResult<Valid
       status: 400,
       code: "invalid_otp",
       message: "Numeric verification code is missing or invalid.",
+      diagnostics: buildOtpRejectionDiagnostics(emailData, action),
     };
   }
 
@@ -845,21 +926,40 @@ export function createSendEmailHandler(
       console.warn(JSON.stringify(entry));
     });
 
-  // Logs strictly { event, status, code } for every deliberate rejection without exposing
-  // messages, request bodies, headers, emails, OTPs, signatures, secrets, or webhook IDs.
+  // Logs strictly { event, status, code } for deliberate rejections, plus strictly
+  // allowlisted structural metadata (no token value/fragment) when code === "invalid_otp".
   function reject(
     status: number,
     code: string,
     message: string,
     extraHeaders?: Record<string, string>,
+    diagnostics?: OtpRejectionDiagnostics,
   ): Response {
     const safeCode = /^[a-z0-9_]+$/.test(code) ? code : "unknown";
+    const entry: RejectionDiagnosticLog = {
+      event: REJECTION_DIAGNOSTIC_EVENT,
+      status,
+      code: safeCode,
+    };
+    if (safeCode === "invalid_otp" && diagnostics) {
+      entry.token_present = Boolean(diagnostics.token_present);
+      entry.token_type = SAFE_TOKEN_TYPES.has(diagnostics.token_type)
+        ? diagnostics.token_type
+        : "other";
+      entry.token_length =
+        entry.token_type === "string" &&
+        typeof diagnostics.token_length === "number" &&
+        Number.isSafeInteger(diagnostics.token_length) &&
+        diagnostics.token_length >= 0
+          ? diagnostics.token_length
+          : null;
+      entry.token_is_six_ascii_digits = Boolean(diagnostics.token_is_six_ascii_digits);
+      if (SUPPORTED_ACTION_SET.has(diagnostics.email_action_type)) {
+        entry.email_action_type = diagnostics.email_action_type;
+      }
+    }
     try {
-      logRejection({
-        event: REJECTION_DIAGNOSTIC_EVENT,
-        status,
-        code: safeCode,
-      });
+      logRejection(entry);
     } catch {
       // Diagnostic logging must never alter or break the HTTP response.
     }
@@ -965,7 +1065,13 @@ export function createSendEmailHandler(
     // 9. Validate action allowlist (`signup`, `magiclink`), recipient email, and exact 6-digit OTP.
     const eventResult = extractAndValidateEvent(parsedJson);
     if (!eventResult.ok) {
-      return reject(eventResult.status, eventResult.code, eventResult.message);
+      return reject(
+        eventResult.status,
+        eventResult.code,
+        eventResult.message,
+        undefined,
+        eventResult.diagnostics,
+      );
     }
 
     // 10. Generate CSPRNG nonce and sign forwarding request (including verified `webhook_id`).

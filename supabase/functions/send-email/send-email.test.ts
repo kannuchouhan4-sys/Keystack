@@ -1055,16 +1055,47 @@ test("logs minimal, non-sensitive rejection diagnostics without altering respons
     const body = (await res.json()) as { error: { code: string; message: string } };
     assert.equal(body.error.code, tc.code, tc.name);
     assert.equal(logs.length, 1, tc.name);
-    assert.deepEqual(Object.keys(logs[0]).sort(), ["code", "event", "status"], tc.name);
-    assert.deepEqual(
-      logs[0],
-      {
-        event: REJECTION_DIAGNOSTIC_EVENT,
-        status: tc.status,
-        code: tc.code,
-      },
-      tc.name,
-    );
+    if (tc.code === "invalid_otp") {
+      assert.deepEqual(
+        Object.keys(logs[0]).sort(),
+        [
+          "code",
+          "email_action_type",
+          "event",
+          "status",
+          "token_is_six_ascii_digits",
+          "token_length",
+          "token_present",
+          "token_type",
+        ],
+        tc.name,
+      );
+      assert.deepEqual(
+        logs[0],
+        {
+          event: REJECTION_DIAGNOSTIC_EVENT,
+          status: 400,
+          code: "invalid_otp",
+          token_present: true,
+          token_type: "string",
+          token_length: 5,
+          token_is_six_ascii_digits: false,
+          email_action_type: "signup",
+        },
+        tc.name,
+      );
+    } else {
+      assert.deepEqual(Object.keys(logs[0]).sort(), ["code", "event", "status"], tc.name);
+      assert.deepEqual(
+        logs[0],
+        {
+          event: REJECTION_DIAGNOSTIC_EVENT,
+          status: tc.status,
+          code: tc.code,
+        },
+        tc.name,
+      );
+    }
 
     const serialized = JSON.stringify(logs[0]);
     for (const forbidden of [
@@ -1109,6 +1140,11 @@ test("logs minimal, non-sensitive rejection diagnostics without altering respons
       event: REJECTION_DIAGNOSTIC_EVENT,
       status: 400,
       code: "invalid_otp",
+      token_present: true,
+      token_type: "string",
+      token_length: 4,
+      token_is_six_ascii_digits: false,
+      email_action_type: "signup",
     });
   } finally {
     console.warn = origWarn;
@@ -1135,4 +1171,201 @@ test("logs minimal, non-sensitive rejection diagnostics without altering respons
     "invalid_otp",
   );
 });
+
+test("invalid_otp logs only safe structural token metadata and never exposes OTP or fragments", async () => {
+  const logs: RejectionDiagnosticLog[] = [];
+  const sensitiveEmail = "otp.diag.user@example.test";
+  const sensitiveAuth = "Bearer secret-otp-diag-token";
+
+  const handler = createSendEmailHandler({
+    getConfig: makeConfig,
+    createWebhookVerifier: createProductionStandardWebhookVerifier,
+    fetchFn: okMailerFetch(),
+    nowMs: () => TEST_NOW_MS,
+    logRejection: (entry) => logs.push(entry),
+  });
+
+  const cases: Array<{
+    name: string;
+    body: string;
+    expected: RejectionDiagnosticLog;
+    forbiddenFragments: string[];
+  }> = [
+    {
+      name: "missing token key",
+      body: JSON.stringify({
+        user: { email: sensitiveEmail },
+        email_data: { email_action_type: "signup" },
+      }),
+      expected: {
+        event: REJECTION_DIAGNOSTIC_EVENT,
+        status: 400,
+        code: "invalid_otp",
+        token_present: false,
+        token_type: "undefined",
+        token_length: null,
+        token_is_six_ascii_digits: false,
+        email_action_type: "signup",
+      },
+      forbiddenFragments: [],
+    },
+    {
+      name: "null token",
+      body: makePayload({ email: sensitiveEmail, token: null, action: "signup" }),
+      expected: {
+        event: REJECTION_DIAGNOSTIC_EVENT,
+        status: 400,
+        code: "invalid_otp",
+        token_present: false,
+        token_type: "null",
+        token_length: null,
+        token_is_six_ascii_digits: false,
+        email_action_type: "signup",
+      },
+      forbiddenFragments: [],
+    },
+    {
+      name: "empty string token",
+      body: makePayload({ email: sensitiveEmail, token: "", action: "signup" }),
+      expected: {
+        event: REJECTION_DIAGNOSTIC_EVENT,
+        status: 400,
+        code: "invalid_otp",
+        token_present: true,
+        token_type: "string",
+        token_length: 0,
+        token_is_six_ascii_digits: false,
+        email_action_type: "signup",
+      },
+      forbiddenFragments: [],
+    },
+    {
+      name: "8-digit string token",
+      body: makePayload({ email: sensitiveEmail, token: "98765432", action: "signup" }),
+      expected: {
+        event: REJECTION_DIAGNOSTIC_EVENT,
+        status: 400,
+        code: "invalid_otp",
+        token_present: true,
+        token_type: "string",
+        token_length: 8,
+        token_is_six_ascii_digits: false,
+        email_action_type: "signup",
+      },
+      forbiddenFragments: ["98765432", "9876", "5432", "987", "432"],
+    },
+    {
+      name: "leading whitespace token on magiclink",
+      body: makePayload({ email: sensitiveEmail, token: " 654321", action: "magiclink" }),
+      expected: {
+        event: REJECTION_DIAGNOSTIC_EVENT,
+        status: 400,
+        code: "invalid_otp",
+        token_present: true,
+        token_type: "string",
+        token_length: 7,
+        token_is_six_ascii_digits: false,
+        email_action_type: "magiclink",
+      },
+      forbiddenFragments: ["654321", "654", "321"],
+    },
+    {
+      name: "numeric token",
+      body: makePayload({ email: sensitiveEmail, token: 482917, action: "signup" }),
+      expected: {
+        event: REJECTION_DIAGNOSTIC_EVENT,
+        status: 400,
+        code: "invalid_otp",
+        token_present: true,
+        token_type: "number",
+        token_length: null,
+        token_is_six_ascii_digits: false,
+        email_action_type: "signup",
+      },
+      forbiddenFragments: ["482917", "482", "917"],
+    },
+    {
+      name: "boolean token",
+      body: makePayload({ email: sensitiveEmail, token: true, action: "signup" }),
+      expected: {
+        event: REJECTION_DIAGNOSTIC_EVENT,
+        status: 400,
+        code: "invalid_otp",
+        token_present: true,
+        token_type: "boolean",
+        token_length: null,
+        token_is_six_ascii_digits: false,
+        email_action_type: "signup",
+      },
+      forbiddenFragments: [],
+    },
+    {
+      name: "array token",
+      body: makePayload({ email: sensitiveEmail, token: ["739152"], action: "signup" }),
+      expected: {
+        event: REJECTION_DIAGNOSTIC_EVENT,
+        status: 400,
+        code: "invalid_otp",
+        token_present: true,
+        token_type: "array",
+        token_length: null,
+        token_is_six_ascii_digits: false,
+        email_action_type: "signup",
+      },
+      forbiddenFragments: ["739152", "739", "152"],
+    },
+    {
+      name: "object token",
+      body: makePayload({ email: sensitiveEmail, token: { value: "816294" }, action: "magiclink" }),
+      expected: {
+        event: REJECTION_DIAGNOSTIC_EVENT,
+        status: 400,
+        code: "invalid_otp",
+        token_present: true,
+        token_type: "object",
+        token_length: null,
+        token_is_six_ascii_digits: false,
+        email_action_type: "magiclink",
+      },
+      forbiddenFragments: ["816294", "816", "294"],
+    },
+  ];
+
+  for (let i = 0; i < cases.length; i++) {
+    const tc = cases[i];
+    logs.length = 0;
+    const webhookId = `msg_otp_diag_${i}`;
+    const res = await handler(
+      makeSignedRequest(tc.body, {
+        id: webhookId,
+        extraHeaders: { Authorization: sensitiveAuth },
+      }),
+    );
+    assert.equal(res.status, 400, tc.name);
+    const resBody = (await res.json()) as { error: { code: string; message: string } };
+    assert.equal(resBody.error.code, "invalid_otp", tc.name);
+    assert.equal(logs.length, 1, tc.name);
+    assert.deepEqual(logs[0], tc.expected, tc.name);
+
+    const serialized = JSON.stringify(logs[0]);
+    for (const forbidden of [
+      ...tc.forbiddenFragments,
+      sensitiveEmail,
+      sensitiveAuth,
+      webhookId,
+      TEST_SUPABASE_HOOK_SECRET,
+      TEST_BASE64_HOOK_SECRET,
+      TEST_HMAC_SECRET,
+      TEST_MAILER_URL,
+      "v1,",
+      "Bearer",
+      resBody.error.message,
+      "token_hash",
+      "redirect_to",
+    ]) {
+      assert.equal(serialized.includes(forbidden), false, `${tc.name} leaked ${forbidden}`);
+    }
+  }
+});
+
 
