@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url";
 import {
   CANONICAL_MESSAGE_VERSION,
   MAX_WEBHOOK_BODY_BYTES,
+  REJECTION_DIAGNOSTIC_EVENT,
   SIGNATURE_VERSION_HEADER,
   SUPPORTED_EMAIL_ACTIONS,
   buildCanonicalMessage,
@@ -14,6 +15,7 @@ import {
   verifyForwardingSignature,
   type ForwardingPayload,
   type ForwardingWirePayload,
+  type RejectionDiagnosticLog,
   type SendEmailConfig,
   type WebhookHeaders,
   type WebhookVerifier,
@@ -899,3 +901,238 @@ test("rejects non-POST methods, non-JSON Content-Type, oversized bodies, and inv
   );
   assert.equal(misconfRes.status, 500);
 });
+
+test("logs minimal, non-sensitive rejection diagnostics without altering responses", async () => {
+  const logs: RejectionDiagnosticLog[] = [];
+  const replayGuard = createInMemoryWebhookReplayGuard();
+  const sensitiveEmail = "private.signup@example.test";
+  const sensitiveOtp = "654321";
+  const sensitiveAuthHeader = "Bearer super-secret-auth-token";
+  const sensitiveWebhookId = "msg_diag_private_001";
+
+  const handler = createSendEmailHandler({
+    getConfig: makeConfig,
+    createWebhookVerifier: createProductionStandardWebhookVerifier,
+    fetchFn: okMailerFetch(),
+    nowMs: () => TEST_NOW_MS,
+    generateNonce: () => TEST_NONCE,
+    replayGuard,
+    logRejection: (entry) => logs.push(entry),
+  });
+
+  // 1. Success emits no rejection log.
+  const okRes = await handler(
+    makeSignedRequest(makePayload({ email: sensitiveEmail, token: sensitiveOtp }), {
+      id: sensitiveWebhookId,
+      extraHeaders: { Authorization: sensitiveAuthHeader },
+    }),
+  );
+  assert.equal(okRes.status, 200);
+  assert.equal(logs.length, 0);
+
+  // 2. Deliberate rejections emit strictly { event, status, code }.
+  const cases: Array<{ name: string; req: Request; status: number; code: string }> = [
+    {
+      name: "duplicate webhook",
+      req: makeSignedRequest(makePayload({ email: sensitiveEmail, token: sensitiveOtp }), {
+        id: sensitiveWebhookId,
+        extraHeaders: { Authorization: sensitiveAuthHeader },
+      }),
+      status: 409,
+      code: "duplicate_webhook",
+    },
+    {
+      name: "invalid content length",
+      req: new Request("https://example.supabase.co/functions/v1/send-email", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": "-5",
+          Authorization: sensitiveAuthHeader,
+        },
+        body: makePayload({ email: sensitiveEmail, token: sensitiveOtp }),
+      }),
+      status: 400,
+      code: "invalid_content_length",
+    },
+    {
+      name: "empty payload",
+      req: makeSignedRequest("", {
+        id: "msg_diag_empty",
+        extraHeaders: { Authorization: sensitiveAuthHeader },
+      }),
+      status: 400,
+      code: "empty_payload",
+    },
+    {
+      name: "malformed json",
+      req: makeSignedRequest(`{bad:${sensitiveEmail}:${sensitiveOtp}`, {
+        id: "msg_diag_malformed",
+        extraHeaders: { Authorization: sensitiveAuthHeader },
+      }),
+      status: 400,
+      code: "malformed_json",
+    },
+    {
+      name: "invalid payload array",
+      req: makeSignedRequest("[]", { id: "msg_diag_array" }),
+      status: 400,
+      code: "invalid_payload",
+    },
+    {
+      name: "missing recipient object",
+      req: makeSignedRequest(JSON.stringify({ email_data: { token: sensitiveOtp } }), {
+        id: "msg_diag_no_user",
+      }),
+      status: 400,
+      code: "missing_recipient",
+    },
+    {
+      name: "missing email data object",
+      req: makeSignedRequest(JSON.stringify({ user: { email: sensitiveEmail } }), {
+        id: "msg_diag_no_email_data",
+      }),
+      status: 400,
+      code: "missing_email_data",
+    },
+    {
+      name: "unsupported action",
+      req: makeSignedRequest(
+        makePayload({ email: sensitiveEmail, token: sensitiveOtp, action: "email_change" }),
+        { id: "msg_diag_action" },
+      ),
+      status: 400,
+      code: "unsupported_action",
+    },
+    {
+      name: "invalid recipient",
+      req: makeSignedRequest(makePayload({ email: "not-an-email", token: sensitiveOtp }), {
+        id: "msg_diag_email",
+      }),
+      status: 400,
+      code: "invalid_recipient",
+    },
+    {
+      name: "invalid otp",
+      req: makeSignedRequest(makePayload({ email: sensitiveEmail, token: "12345" }), {
+        id: "msg_diag_otp",
+      }),
+      status: 400,
+      code: "invalid_otp",
+    },
+    {
+      name: "invalid signature",
+      req: makeSignedRequest(makePayload({ email: sensitiveEmail, token: sensitiveOtp }), {
+        id: "msg_diag_badsig",
+        overrideSignature: "v1,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        extraHeaders: { Authorization: sensitiveAuthHeader },
+      }),
+      status: 401,
+      code: "invalid_signature",
+    },
+    {
+      name: "method not allowed",
+      req: new Request("https://example.supabase.co/functions/v1/send-email", { method: "GET" }),
+      status: 405,
+      code: "method_not_allowed",
+    },
+    {
+      name: "unsupported media type",
+      req: new Request("https://example.supabase.co/functions/v1/send-email", {
+        method: "POST",
+        headers: { "Content-Type": "text/plain" },
+        body: sensitiveEmail,
+      }),
+      status: 415,
+      code: "unsupported_media_type",
+    },
+  ];
+
+  for (const tc of cases) {
+    logs.length = 0;
+    const res = await handler(tc.req);
+    assert.equal(res.status, tc.status, tc.name);
+    const body = (await res.json()) as { error: { code: string; message: string } };
+    assert.equal(body.error.code, tc.code, tc.name);
+    assert.equal(logs.length, 1, tc.name);
+    assert.deepEqual(Object.keys(logs[0]).sort(), ["code", "event", "status"], tc.name);
+    assert.deepEqual(
+      logs[0],
+      {
+        event: REJECTION_DIAGNOSTIC_EVENT,
+        status: tc.status,
+        code: tc.code,
+      },
+      tc.name,
+    );
+
+    const serialized = JSON.stringify(logs[0]);
+    for (const forbidden of [
+      sensitiveEmail,
+      sensitiveOtp,
+      sensitiveAuthHeader,
+      sensitiveWebhookId,
+      TEST_SUPABASE_HOOK_SECRET,
+      TEST_BASE64_HOOK_SECRET,
+      TEST_HMAC_SECRET,
+      TEST_MAILER_URL,
+      "msg_diag_",
+      "v1,",
+      "Bearer",
+      body.error.message,
+    ]) {
+      assert.equal(serialized.includes(forbidden), false, `${tc.name} leaked ${forbidden}`);
+    }
+  }
+
+  // 3. Default console.warn emits JSON with the same strict schema.
+  const warnLines: string[] = [];
+  const origWarn = console.warn;
+  console.warn = (msg?: unknown) => {
+    warnLines.push(String(msg));
+  };
+  try {
+    const defaultHandler = createSendEmailHandler({
+      getConfig: makeConfig,
+      createWebhookVerifier: createProductionStandardWebhookVerifier,
+      fetchFn: okMailerFetch(),
+      nowMs: () => TEST_NOW_MS,
+    });
+    const res = await defaultHandler(
+      makeSignedRequest(makePayload({ email: sensitiveEmail, token: "12ab" }), {
+        id: "msg_diag_default",
+      }),
+    );
+    assert.equal(res.status, 400);
+    assert.equal(warnLines.length, 1);
+    assert.deepEqual(JSON.parse(warnLines[0]), {
+      event: REJECTION_DIAGNOSTIC_EVENT,
+      status: 400,
+      code: "invalid_otp",
+    });
+  } finally {
+    console.warn = origWarn;
+  }
+
+  // 4. A throwing diagnostic logger must never change the HTTP response.
+  const throwingLoggerHandler = createSendEmailHandler({
+    getConfig: makeConfig,
+    createWebhookVerifier: createProductionStandardWebhookVerifier,
+    fetchFn: okMailerFetch(),
+    nowMs: () => TEST_NOW_MS,
+    logRejection: () => {
+      throw new Error("logger_failed");
+    },
+  });
+  const resAfterThrow = await throwingLoggerHandler(
+    makeSignedRequest(makePayload({ email: sensitiveEmail, token: "bad" }), {
+      id: "msg_diag_throw",
+    }),
+  );
+  assert.equal(resAfterThrow.status, 400);
+  assert.equal(
+    ((await resAfterThrow.json()) as { error: { code: string } }).error.code,
+    "invalid_otp",
+  );
+});
+

@@ -33,6 +33,7 @@ export const MIN_WEBHOOK_SECRET_BYTES = 16;
 
 export const CANONICAL_MESSAGE_VERSION = "KEYSTACK-MAILER-V2";
 export const SIGNATURE_VERSION_HEADER = "v2";
+export const REJECTION_DIAGNOSTIC_EVENT = "send_email_hook_rejected";
 
 /**
  * Email authentication actions supported by VAULT's manual 6-digit numeric OTP flow:
@@ -104,6 +105,12 @@ export interface WebhookReplayGuard {
   release(webhookId: string): void;
 }
 
+export interface RejectionDiagnosticLog {
+  event: typeof REJECTION_DIAGNOSTIC_EVENT;
+  status: number;
+  code: string;
+}
+
 export interface SendEmailHandlerDeps {
   getConfig: () => SendEmailConfig;
   createWebhookVerifier: (base64HookSecret: string) => WebhookVerifier;
@@ -111,6 +118,7 @@ export interface SendEmailHandlerDeps {
   nowMs?: () => number;
   generateNonce?: () => string;
   replayGuard?: WebhookReplayGuard;
+  logRejection?: (entry: RejectionDiagnosticLog) => void;
 }
 
 export interface ForwardingPayload {
@@ -831,11 +839,37 @@ export function createSendEmailHandler(
   const nowMs = deps.nowMs ?? (() => Date.now());
   const generateNonce = deps.generateNonce ?? defaultGenerateNonce;
   const replayGuard = deps.replayGuard;
+  const logRejection =
+    deps.logRejection ??
+    ((entry: RejectionDiagnosticLog) => {
+      console.warn(JSON.stringify(entry));
+    });
+
+  // Logs strictly { event, status, code } for every deliberate rejection without exposing
+  // messages, request bodies, headers, emails, OTPs, signatures, secrets, or webhook IDs.
+  function reject(
+    status: number,
+    code: string,
+    message: string,
+    extraHeaders?: Record<string, string>,
+  ): Response {
+    const safeCode = /^[a-z0-9_]+$/.test(code) ? code : "unknown";
+    try {
+      logRejection({
+        event: REJECTION_DIAGNOSTIC_EVENT,
+        status,
+        code: safeCode,
+      });
+    } catch {
+      // Diagnostic logging must never alter or break the HTTP response.
+    }
+    return errorResponse(status, code, message, extraHeaders);
+  }
 
   return async (req: Request): Promise<Response> => {
     // 1. Accept POST only.
     if (req.method !== "POST") {
-      return errorResponse(405, "method_not_allowed", "Only POST requests are allowed.", {
+      return reject(405, "method_not_allowed", "Only POST requests are allowed.", {
         Allow: "POST",
       });
     }
@@ -843,7 +877,7 @@ export function createSendEmailHandler(
     // 2. Require JSON Content-Type.
     const contentType = (req.headers.get("content-type") ?? "").trim().toLowerCase();
     if (!contentType.startsWith("application/json")) {
-      return errorResponse(415, "unsupported_media_type", "Content-Type must be application/json.");
+      return reject(415, "unsupported_media_type", "Content-Type must be application/json.");
     }
 
     // 3. Reject declared oversized bodies immediately before reading.
@@ -851,10 +885,10 @@ export function createSendEmailHandler(
     if (declaredLength !== null) {
       const parsedLength = Number(declaredLength);
       if (!Number.isFinite(parsedLength) || parsedLength < 0) {
-        return errorResponse(400, "invalid_content_length", "Invalid Content-Length header.");
+        return reject(400, "invalid_content_length", "Invalid Content-Length header.");
       }
       if (parsedLength > MAX_WEBHOOK_BODY_BYTES) {
-        return errorResponse(413, "payload_too_large", "Webhook request body exceeds maximum size.");
+        return reject(413, "payload_too_large", "Webhook request body exceeds maximum size.");
       }
     }
 
@@ -863,20 +897,20 @@ export function createSendEmailHandler(
     try {
       config = deps.getConfig();
     } catch {
-      return errorResponse(500, "server_misconfigured", "Email hook is not configured.");
+      return reject(500, "server_misconfigured", "Email hook is not configured.");
     }
 
     const base64HookSecret = normalizeSupabaseHookSecret(config.webhookSecret);
     const mailerUrl = validateMailerUrl(config.mailerUrl);
     const hmacSecret = validateHmacSecret(config.mailerHmacSecret);
     if (!base64HookSecret || !mailerUrl || !hmacSecret) {
-      return errorResponse(500, "server_misconfigured", "Email hook is not configured.");
+      return reject(500, "server_misconfigured", "Email hook is not configured.");
     }
 
     // 5. Extract required Standard Webhooks headers and check timestamp freshness.
     const headerResult = extractWebhookHeaders(req.headers);
     if (!headerResult.ok) {
-      return errorResponse(headerResult.status, headerResult.code, headerResult.message);
+      return reject(headerResult.status, headerResult.code, headerResult.message);
     }
     const webhookHeaders = headerResult.value;
     const nowSeconds = Math.floor(nowMs() / 1000);
@@ -888,20 +922,20 @@ export function createSendEmailHandler(
       toleranceSeconds,
     );
     if (!tsResult.ok) {
-      return errorResponse(tsResult.status, tsResult.code, tsResult.message);
+      return reject(tsResult.status, tsResult.code, tsResult.message);
     }
 
     // 6. Read bounded raw request body BEFORE parsing JSON so HMAC verification runs on exact bytes.
     const rawRead = await readUtf8WithLimit(req.body, MAX_WEBHOOK_BODY_BYTES);
     if (!rawRead.ok) {
       if (rawRead.reason === "too_large") {
-        return errorResponse(413, "payload_too_large", "Webhook request body exceeds maximum size.");
+        return reject(413, "payload_too_large", "Webhook request body exceeds maximum size.");
       }
-      return errorResponse(400, "invalid_encoding", "Webhook request body must be valid UTF-8.");
+      return reject(400, "invalid_encoding", "Webhook request body must be valid UTF-8.");
     }
     const rawBody = rawRead.text;
     if (rawBody.length === 0) {
-      return errorResponse(400, "empty_payload", "Webhook request body is empty.");
+      return reject(400, "empty_payload", "Webhook request body is empty.");
     }
 
     // 7. Verify incoming request signature using the official Standard Webhooks library.
@@ -913,9 +947,9 @@ export function createSendEmailHandler(
       // `standardwebhooks@1.0.0` runs `JSON.parse` only after the HMAC-SHA256 signature matches,
       // so a SyntaxError indicates an authenticated webhook containing malformed JSON.
       if (err instanceof SyntaxError) {
-        return errorResponse(400, "malformed_json", "Webhook request body is not valid JSON.");
+        return reject(400, "malformed_json", "Webhook request body is not valid JSON.");
       }
-      return errorResponse(401, "invalid_signature", "Webhook signature verification failed.");
+      return reject(401, "invalid_signature", "Webhook signature verification failed.");
     }
 
     const verifiedWebhookId = webhookHeaders["webhook-id"];
@@ -925,19 +959,19 @@ export function createSendEmailHandler(
     try {
       parsedJson = JSON.parse(rawBody);
     } catch {
-      return errorResponse(400, "malformed_json", "Webhook request body is not valid JSON.");
+      return reject(400, "malformed_json", "Webhook request body is not valid JSON.");
     }
 
     // 9. Validate action allowlist (`signup`, `magiclink`), recipient email, and exact 6-digit OTP.
     const eventResult = extractAndValidateEvent(parsedJson);
     if (!eventResult.ok) {
-      return errorResponse(eventResult.status, eventResult.code, eventResult.message);
+      return reject(eventResult.status, eventResult.code, eventResult.message);
     }
 
     // 10. Generate CSPRNG nonce and sign forwarding request (including verified `webhook_id`).
     const nonce = generateNonce();
     if (!NONCE_REGEX.test(nonce)) {
-      return errorResponse(500, "nonce_generation_failed", "Could not prepare delivery request.");
+      return reject(500, "nonce_generation_failed", "Could not prepare delivery request.");
     }
 
     let signedRequest: SignedForwardingRequest;
@@ -950,7 +984,7 @@ export function createSendEmailHandler(
         nonce,
       );
     } catch {
-      return errorResponse(500, "signing_failed", "Could not sign delivery request.");
+      return reject(500, "signing_failed", "Could not sign delivery request.");
     }
 
     // 11. Atomically reserve verified `webhook_id` before sending so concurrent duplicates cannot
@@ -958,17 +992,17 @@ export function createSendEmailHandler(
     if (replayGuard) {
       const status = replayGuard.reserve(verifiedWebhookId, nowSeconds);
       if (status === "delivered") {
-        return errorResponse(409, "duplicate_webhook", "Duplicate webhook delivery rejected.");
+        return reject(409, "duplicate_webhook", "Duplicate webhook delivery rejected.");
       }
       if (status === "in_flight") {
-        return errorResponse(
+        return reject(
           409,
           "webhook_in_progress",
           "Webhook delivery is already in progress.",
         );
       }
       if (status === "uncertain") {
-        return errorResponse(
+        return reject(
           409,
           "webhook_uncertain",
           "Previous delivery outcome is uncertain; automatic resend blocked.",
@@ -983,7 +1017,7 @@ export function createSendEmailHandler(
       forwardOutcome = await forwardOtpToMailer(mailerUrl, signedRequest, timeoutMs, fetchFn);
     } catch {
       replayGuard?.markUncertain(verifiedWebhookId, nowSeconds);
-      return errorResponse(
+      return reject(
         502,
         "downstream_network_error",
         "Could not reach the downstream email service.",
@@ -996,7 +1030,7 @@ export function createSendEmailHandler(
       } else {
         replayGuard?.release(verifiedWebhookId);
       }
-      return errorResponse(forwardOutcome.status, forwardOutcome.code, forwardOutcome.message);
+      return reject(forwardOutcome.status, forwardOutcome.code, forwardOutcome.message);
     }
 
     replayGuard?.markDelivered(verifiedWebhookId, nowSeconds);

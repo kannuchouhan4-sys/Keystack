@@ -6,6 +6,7 @@ import {
   WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS,
   createInMemoryWebhookReplayGuard,
   createSendEmailHandler,
+  type RejectionDiagnosticLog,
   type WebhookHeaders,
 } from "./core.ts";
 
@@ -36,6 +37,9 @@ const handler = createSendEmailHandler({
     };
   },
   replayGuard,
+  logRejection: (entry: RejectionDiagnosticLog) => {
+    console.warn(JSON.stringify(entry));
+  },
 });
 
 Deno.serve(handler);
