@@ -132,6 +132,7 @@ fun VaultPinDotsField(
     modifier: Modifier = Modifier,
     length: Int = 6,
     isError: Boolean = false,
+    errorEventId: Long? = null,
     isSuccess: Boolean = false,
     autoFocus: Boolean = false,
     inputTestTag: String? = null
@@ -140,6 +141,11 @@ fun VaultPinDotsField(
     val reducedMotion = VaultTheme.isReducedMotion
     val enteredCount = value.length.coerceIn(0, length)
     val stateSummary = "$enteredCount of $length digits entered"
+    val shakeKey = when {
+        !isError -> null
+        errorEventId != null -> if (errorEventId != 0L) "pin_err_event_$errorEventId" else null
+        else -> "pin_err_static"
+    }
 
     LaunchedEffect(autoFocus) {
         if (autoFocus) {
@@ -149,13 +155,13 @@ fun VaultPinDotsField(
 
     BasicTextField(
         value = value,
-        onValueChange = { raw -> onValueChange(raw.filter { it.isDigit() }.take(length)) },
+        onValueChange = { raw -> onValueChange(raw.filter { it in '0'..'9' }.take(length)) },
         singleLine = true,
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
         visualTransformation = PasswordVisualTransformation(),
         modifier = modifier
             .fillMaxWidth()
-            .vaultErrorShake(if (isError) "pin_err_${value.length}" else null)
+            .vaultErrorShake(shakeKey)
             .focusRequester(focusRequester)
             .semantics {
                 contentDescription = "$length-digit PIN input"

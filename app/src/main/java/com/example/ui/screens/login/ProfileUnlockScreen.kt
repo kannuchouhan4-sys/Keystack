@@ -6,7 +6,6 @@ import android.content.ContextWrapper
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -90,12 +89,14 @@ fun ProfileUnlockScreen(
     onBiometricUnlockClick: () -> Unit,
     onSwitchProfileClick: () -> Unit,
     onForgotClick: () -> Unit,
-    onBackClick: () -> Unit
+    onBackClick: () -> Unit,
+    onClearAuthError: () -> Unit = {}
 ) {
     val context = LocalContext.current
     var secretInput by remember { mutableStateOf("") }
     var passwordVisible by rememberSaveable { mutableStateOf(false) }
     var localError by remember { mutableStateOf<String?>(null) }
+    var localErrorEventId by remember { mutableStateOf(0L) }
 
     val biometricAvailability = remember(context) { BiometricKeyHelper.checkAvailability(context) }
     val activeMethod = profile?.securityMethod ?: ProfileSecurityMethod.PIN
@@ -103,6 +104,11 @@ fun ProfileUnlockScreen(
     val initials = profile?.initials ?: "KS"
     val isLockedOut = authState.lockoutRemainingSeconds > 0
     val combinedError = localError ?: authState.errorMessage
+    val activeErrorEventId = when {
+        localError != null -> -localErrorEventId
+        authState.errorMessage != null -> authState.errorEventId
+        else -> 0L
+    }
 
     DisposableEffect(Unit) {
         val window = context.findUnlockActivity()?.window
@@ -157,8 +163,7 @@ fun ProfileUnlockScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .widthIn(max = 460.dp)
-                        .padding(vertical = VaultSpacing.Lg)
-                        .animateContentSize(),
+                        .padding(vertical = VaultSpacing.Lg),
                     contentPadding = PaddingValues(VaultSpacing.Lg)
                 ) {
                     Column(
@@ -212,10 +217,12 @@ fun ProfileUnlockScreen(
                                     VaultPinDotsField(
                                         value = secretInput,
                                         onValueChange = { raw ->
-                                            secretInput = raw.filter { it.isDigit() }.take(6)
-                                            localError = null
+                                            secretInput = raw.filter { it in '0'..'9' }.take(6)
+                                            if (localError != null) localError = null
+                                            if (authState.errorMessage != null) onClearAuthError()
                                         },
                                         isError = combinedError != null,
+                                        errorEventId = activeErrorEventId,
                                         inputTestTag = "unlock_pin_field"
                                     )
                                     if (combinedError != null) {
@@ -234,7 +241,8 @@ fun ProfileUnlockScreen(
                                     value = secretInput,
                                     onValueChange = {
                                         secretInput = it.take(64)
-                                        localError = null
+                                        if (localError != null) localError = null
+                                        if (authState.errorMessage != null) onClearAuthError()
                                     },
                                     label = "Vault Password",
                                     placeholder = "Enter your password",
@@ -286,7 +294,9 @@ fun ProfileUnlockScreen(
                                 }
                                 if (err != null) {
                                     localError = err
+                                    localErrorEventId += 1L
                                 } else {
+                                    localError = null
                                     val candidate = secretInput
                                     secretInput = ""
                                     onUnlockSubmit(candidate)
@@ -307,6 +317,7 @@ fun ProfileUnlockScreen(
                                         is BiometricAvailability.Available -> onBiometricUnlockClick()
                                         is BiometricAvailability.Unavailable -> {
                                             localError = biometricAvailability.reason
+                                            localErrorEventId += 1L
                                         }
                                     }
                                 },

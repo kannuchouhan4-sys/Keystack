@@ -44,11 +44,20 @@ data class HardwareWrapResult(
     val securityLevel: HardwareSecurityLevel
 )
 
+enum class HardwareKeyFailureKind {
+    MISSING,
+    INVALIDATED,
+    TAG_MISMATCH
+}
+
 class PinHardwareUnavailableException(message: String, cause: Throwable? = null) :
     VaultCryptoException(message, cause)
 
-class PinHardwareKeyInvalidatedException(message: String, cause: Throwable? = null) :
-    VaultCryptoException(message, cause)
+class PinHardwareKeyInvalidatedException(
+    message: String,
+    cause: Throwable? = null,
+    val kind: HardwareKeyFailureKind = HardwareKeyFailureKind.INVALIDATED
+) : VaultCryptoException(message, cause)
 
 /**
  * Non-exportable device-bound AES-256-GCM key wrapper protecting the inner PBKDF2 PIN envelope.
@@ -154,7 +163,11 @@ class AndroidKeystorePinKeyCipher(
                 securityLevel = inspectKeySecurityLevel(key)
             )
         } catch (e: KeyPermanentlyInvalidatedException) {
-            throw PinHardwareKeyInvalidatedException("Device PIN protection key was invalidated.", e)
+            throw PinHardwareKeyInvalidatedException(
+                message = "Device PIN protection key was invalidated.",
+                cause = e,
+                kind = HardwareKeyFailureKind.INVALIDATED
+            )
         } catch (e: Exception) {
             throw PinHardwareUnavailableException("Unable to protect PIN envelope with device Keystore.", e)
         }
@@ -173,7 +186,8 @@ class AndroidKeystorePinKeyCipher(
         } catch (e: Exception) {
             throw PinHardwareUnavailableException("Unable to access device Keystore entry.", e)
         } ?: throw PinHardwareKeyInvalidatedException(
-            "Device PIN protection key is missing or was removed. Use your recovery key to restore access."
+            message = "Device PIN protection key is missing or was removed. Use your recovery key to restore access.",
+            kind = HardwareKeyFailureKind.MISSING
         )
 
         return try {
@@ -183,13 +197,15 @@ class AndroidKeystorePinKeyCipher(
             cipher.doFinal(ciphertext)
         } catch (e: KeyPermanentlyInvalidatedException) {
             throw PinHardwareKeyInvalidatedException(
-                "Device PIN protection key was invalidated. Use your recovery key to restore access.",
-                e
+                message = "Device PIN protection key was invalidated. Use your recovery key to restore access.",
+                cause = e,
+                kind = HardwareKeyFailureKind.INVALIDATED
             )
         } catch (e: AEADBadTagException) {
             throw PinHardwareKeyInvalidatedException(
-                "Device PIN envelope failed authentication. Key material may have changed or database was copied from another device.",
-                e
+                message = "Device PIN envelope failed authentication. Key material may have changed or database was copied from another device.",
+                cause = e,
+                kind = HardwareKeyFailureKind.TAG_MISMATCH
             )
         } catch (e: Exception) {
             throw PinHardwareUnavailableException("Unable to decrypt device PIN envelope.", e)
@@ -297,7 +313,8 @@ class JcePinHardwareKeyCipher(
     ): ByteArray {
         val key = keys[profileId]
             ?: throw PinHardwareKeyInvalidatedException(
-                "Device PIN protection key is missing or was removed. Use your recovery key to restore access."
+                message = "Device PIN protection key is missing or was removed. Use your recovery key to restore access.",
+                kind = HardwareKeyFailureKind.MISSING
             )
         return try {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
@@ -306,8 +323,9 @@ class JcePinHardwareKeyCipher(
             cipher.doFinal(ciphertext)
         } catch (e: AEADBadTagException) {
             throw PinHardwareKeyInvalidatedException(
-                "Device PIN envelope failed authentication. Use your recovery key to restore access.",
-                e
+                message = "Device PIN envelope failed authentication. Use your recovery key to restore access.",
+                cause = e,
+                kind = HardwareKeyFailureKind.TAG_MISMATCH
             )
         }
     }

@@ -144,7 +144,7 @@ class RegistrationViewModel : ViewModel() {
 
     fun onSecretInputChange(value: String) {
         val filtered = if (_uiState.value.securityMethod == ProfileSecurityMethod.PIN) {
-            value.filter { it.isDigit() }.take(6)
+            value.filter { it in '0'..'9' }.take(6)
         } else {
             value.take(64)
         }
@@ -154,7 +154,7 @@ class RegistrationViewModel : ViewModel() {
 
     fun onConfirmInputChange(value: String) {
         val filtered = if (_uiState.value.securityMethod == ProfileSecurityMethod.PIN) {
-            value.filter { it.isDigit() }.take(6)
+            value.filter { it in '0'..'9' }.take(6)
         } else {
             value.take(64)
         }

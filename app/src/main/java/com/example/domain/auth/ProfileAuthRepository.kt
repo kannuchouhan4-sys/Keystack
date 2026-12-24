@@ -8,7 +8,10 @@ import com.example.data.local.ProfileDao
 import com.example.data.local.ProfileEntity
 import com.example.security.BiometricKeyDeletionResult
 import com.example.security.BiometricKeyHelper
+import com.example.security.CorruptedEnvelopeException
+import com.example.security.HardwareKeyFailureKind
 import com.example.security.HardwareSecurityLevel
+import com.example.security.InvalidSecretException
 import com.example.security.PinHardwareKeyCipher
 import com.example.security.PinHardwareKeyInvalidatedException
 import com.example.security.PinHardwareUnavailableException
@@ -92,11 +95,26 @@ data class ProfileRegistrationResult(
     val formattedRecoveryKey: String
 )
 
+enum class UnlockFailureReason {
+    INVALID_PIN_OR_PASSWORD,
+    MISSING_HARDWARE_KEY,
+    INVALIDATED_HARDWARE_KEY,
+    KEYSTORE_UNAVAILABLE,
+    CORRUPTED_ENVELOPE,
+    PROFILE_NOT_FOUND,
+    UNEXPECTED_ERROR
+}
+
 sealed interface LocalUnlockResult {
     data class Unlocked(val profileId: String) : LocalUnlockResult
     data class NeedsSecuritySetup(val profileId: String) : LocalUnlockResult
     data class RateLimited(val remainingMillis: Long, val attempts: Int) : LocalUnlockResult
-    data class Failed(val message: String, val attempts: Int, val lockoutMillis: Long = 0L) : LocalUnlockResult
+    data class Failed(
+        val message: String,
+        val attempts: Int,
+        val lockoutMillis: Long = 0L,
+        val reason: UnlockFailureReason = UnlockFailureReason.INVALID_PIN_OR_PASSWORD
+    ) : LocalUnlockResult
 }
 
 /**
@@ -317,7 +335,11 @@ class ProfileAuthRepository(
     ): LocalUnlockResult = withContext(Dispatchers.IO) {
         try {
             val entity = profileDao.getProfileById(profileId)
-                ?: return@withContext LocalUnlockResult.Failed("Profile not found.", attempts = 0)
+                ?: return@withContext LocalUnlockResult.Failed(
+                    message = "Profile not found.",
+                    attempts = 0,
+                    reason = UnlockFailureReason.PROFILE_NOT_FOUND
+                )
             if (!entity.isSecurityConfigured) {
                 return@withContext LocalUnlockResult.NeedsSecuritySetup(profileId)
             }
@@ -330,8 +352,9 @@ class ProfileAuthRepository(
 
             val pinEnvelope = entity.pinKeyEnvelopeBase64
                 ?: return@withContext LocalUnlockResult.Failed(
-                    "Authentication record is corrupted. Use your recovery key.",
-                    attempts = entity.failedAttempts
+                    message = "Authentication record is corrupted. Use your recovery key.",
+                    attempts = entity.failedAttempts,
+                    reason = UnlockFailureReason.CORRUPTED_ENVELOPE
                 )
 
             val dek = try {
@@ -343,17 +366,35 @@ class ProfileAuthRepository(
                 )
             } catch (e: PinHardwareKeyInvalidatedException) {
                 // Hardware key issue is NOT a wrong PIN guess — do not penalize lockout counter.
+                val reason = if (e.kind == HardwareKeyFailureKind.MISSING) {
+                    UnlockFailureReason.MISSING_HARDWARE_KEY
+                } else {
+                    UnlockFailureReason.INVALIDATED_HARDWARE_KEY
+                }
+                val fallbackMsg = if (e.kind == HardwareKeyFailureKind.MISSING) {
+                    "Device PIN protection key is missing. Use your recovery key to restore access."
+                } else {
+                    "Device PIN protection key was invalidated. Use your recovery key to restore access."
+                }
                 return@withContext LocalUnlockResult.Failed(
-                    message = e.message
-                        ?: "Device PIN protection key was invalidated. Use your recovery key to restore access.",
-                    attempts = entity.failedAttempts
+                    message = e.message ?: fallbackMsg,
+                    attempts = entity.failedAttempts,
+                    reason = reason
                 )
             } catch (e: PinHardwareUnavailableException) {
                 return@withContext LocalUnlockResult.Failed(
                     message = e.message ?: "Device Keystore is currently unavailable.",
-                    attempts = entity.failedAttempts
+                    attempts = entity.failedAttempts,
+                    reason = UnlockFailureReason.KEYSTORE_UNAVAILABLE
                 )
-            } catch (e: VaultCryptoException) {
+            } catch (e: CorruptedEnvelopeException) {
+                // Corrupted or incompatible envelope metadata is NOT a wrong PIN guess.
+                return@withContext LocalUnlockResult.Failed(
+                    message = e.message ?: "Authentication record is corrupted. Use your recovery key.",
+                    attempts = entity.failedAttempts,
+                    reason = UnlockFailureReason.CORRUPTED_ENVELOPE
+                )
+            } catch (e: InvalidSecretException) {
                 val nextAttempts = entity.failedAttempts + 1
                 val delayMs = computeLockoutDelayMillis(nextAttempts)
                 val lockoutUntil = if (delayMs > 0L) nowMillis + delayMs else 0L
@@ -363,7 +404,26 @@ class ProfileAuthRepository(
                 } else {
                     e.message ?: "Incorrect PIN or password."
                 }
-                return@withContext LocalUnlockResult.Failed(msg, attempts = nextAttempts, lockoutMillis = delayMs)
+                return@withContext LocalUnlockResult.Failed(
+                    message = msg,
+                    attempts = nextAttempts,
+                    lockoutMillis = delayMs,
+                    reason = UnlockFailureReason.INVALID_PIN_OR_PASSWORD
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: VaultCryptoException) {
+                return@withContext LocalUnlockResult.Failed(
+                    message = "Unable to verify credentials due to a security error. Try again or use your recovery key.",
+                    attempts = entity.failedAttempts,
+                    reason = UnlockFailureReason.UNEXPECTED_ERROR
+                )
+            } catch (_: Exception) {
+                return@withContext LocalUnlockResult.Failed(
+                    message = "Unable to unlock right now. Please try again.",
+                    attempts = entity.failedAttempts,
+                    reason = UnlockFailureReason.UNEXPECTED_ERROR
+                )
             }
 
             try {
@@ -819,7 +879,11 @@ class ProfileAuthRepository(
     ): LocalUnlockResult = withContext(Dispatchers.IO) {
         try {
             val entity = profileDao.getProfileById(profileId)
-                ?: return@withContext LocalUnlockResult.Failed("Profile not found.", attempts = 0)
+                ?: return@withContext LocalUnlockResult.Failed(
+                    message = "Profile not found.",
+                    attempts = 0,
+                    reason = UnlockFailureReason.PROFILE_NOT_FOUND
+                )
             if (!entity.isSecurityConfigured) {
                 return@withContext LocalUnlockResult.NeedsSecuritySetup(profileId)
             }
@@ -831,8 +895,9 @@ class ProfileAuthRepository(
             }
             val pinEnvelope = entity.pinKeyEnvelopeBase64
                 ?: return@withContext LocalUnlockResult.Failed(
-                    "Authentication record is corrupted. Use your recovery key.",
-                    attempts = entity.failedAttempts
+                    message = "Authentication record is corrupted. Use your recovery key.",
+                    attempts = entity.failedAttempts,
+                    reason = UnlockFailureReason.CORRUPTED_ENVELOPE
                 )
 
             val dek = try {
@@ -843,16 +908,29 @@ class ProfileAuthRepository(
                     pinHardwareKeyCipher = pinHardwareKeyCipher
                 )
             } catch (e: PinHardwareKeyInvalidatedException) {
+                val reason = if (e.kind == HardwareKeyFailureKind.MISSING) {
+                    UnlockFailureReason.MISSING_HARDWARE_KEY
+                } else {
+                    UnlockFailureReason.INVALIDATED_HARDWARE_KEY
+                }
                 return@withContext LocalUnlockResult.Failed(
                     message = e.message ?: "Device PIN protection key was invalidated.",
-                    attempts = entity.failedAttempts
+                    attempts = entity.failedAttempts,
+                    reason = reason
                 )
             } catch (e: PinHardwareUnavailableException) {
                 return@withContext LocalUnlockResult.Failed(
                     message = e.message ?: "Device Keystore is currently unavailable.",
-                    attempts = entity.failedAttempts
+                    attempts = entity.failedAttempts,
+                    reason = UnlockFailureReason.KEYSTORE_UNAVAILABLE
                 )
-            } catch (e: VaultCryptoException) {
+            } catch (e: CorruptedEnvelopeException) {
+                return@withContext LocalUnlockResult.Failed(
+                    message = e.message ?: "Authentication record is corrupted. Use your recovery key.",
+                    attempts = entity.failedAttempts,
+                    reason = UnlockFailureReason.CORRUPTED_ENVELOPE
+                )
+            } catch (e: InvalidSecretException) {
                 val nextAttempts = entity.failedAttempts + 1
                 val delayMs = computeLockoutDelayMillis(nextAttempts)
                 val lockoutUntil = if (delayMs > 0L) nowMillis + delayMs else 0L
@@ -862,7 +940,26 @@ class ProfileAuthRepository(
                 } else {
                     e.message ?: "Incorrect PIN or password."
                 }
-                return@withContext LocalUnlockResult.Failed(msg, attempts = nextAttempts, lockoutMillis = delayMs)
+                return@withContext LocalUnlockResult.Failed(
+                    message = msg,
+                    attempts = nextAttempts,
+                    lockoutMillis = delayMs,
+                    reason = UnlockFailureReason.INVALID_PIN_OR_PASSWORD
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: VaultCryptoException) {
+                return@withContext LocalUnlockResult.Failed(
+                    message = "Unable to verify credentials due to a security error.",
+                    attempts = entity.failedAttempts,
+                    reason = UnlockFailureReason.UNEXPECTED_ERROR
+                )
+            } catch (_: Exception) {
+                return@withContext LocalUnlockResult.Failed(
+                    message = "Unable to verify credentials right now. Please try again.",
+                    attempts = entity.failedAttempts,
+                    reason = UnlockFailureReason.UNEXPECTED_ERROR
+                )
             }
 
             try {

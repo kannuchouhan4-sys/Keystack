@@ -99,7 +99,7 @@ object FormValidators {
 
     fun validatePin(pin: String): String? = when {
         pin.length != 6 -> "PIN must be exactly 6 digits."
-        !pin.all { it.isDigit() } -> "PIN must contain digits only."
+        !pin.all { it in '0'..'9' } -> "PIN must contain digits only."
         else -> null
     }
 
@@ -128,7 +128,7 @@ object FormValidators {
 
     fun validateOtp(otp: String): String? = when {
         otp.length != 6 -> "Enter all 6 digits of the verification code."
-        !otp.all { it.isDigit() } -> "Verification code must contain digits only."
+        !otp.all { it in '0'..'9' } -> "Verification code must contain digits only."
         else -> null
     }
 

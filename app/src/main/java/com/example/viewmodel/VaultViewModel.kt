@@ -16,6 +16,7 @@ import com.example.domain.auth.ProfileAuthRepository
 import com.example.domain.auth.ProfileSecurityMethod
 import com.example.domain.auth.ProfileSecuritySummary
 import com.example.domain.auth.RegisteredProfileDetails
+import com.example.domain.auth.UnlockFailureReason
 import com.example.domain.vault.CredentialCategory
 import com.example.domain.vault.CredentialDraft
 import com.example.domain.vault.CredentialRepository
@@ -23,23 +24,30 @@ import com.example.domain.vault.CredentialValidationErrors
 import com.example.domain.vault.CredentialValidator
 import com.example.domain.vault.DecryptedViewerFile
 import com.example.domain.vault.DocumentCategory
+import com.example.domain.vault.DocumentDraftPayload
 import com.example.domain.vault.DocumentRepository
 import com.example.domain.vault.DocumentSortOption
 import com.example.domain.vault.DocumentType
+import com.example.domain.vault.EncryptedDocumentDraftStore
 import com.example.domain.vault.PickedDocumentDraft
 import com.example.domain.vault.ProfileDeletionResult
+import com.example.domain.vault.StagedDraftAttachment
 import com.example.domain.vault.VaultActivityEntry
 import com.example.domain.vault.VaultCredential
 import com.example.domain.vault.VaultDocument
 import com.example.domain.vault.VaultProfileSummary
 import com.example.security.BiometricKeyHelper
 import com.example.security.ProfileKeyManager
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -47,9 +55,14 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+
+sealed interface VaultNavEvent {
+    data class DocumentSaved(val documentId: String, val saveToken: Long) : VaultNavEvent
+}
 
 data class AddDocumentFormState(
     val name: String = "",
@@ -60,12 +73,24 @@ data class AddDocumentFormState(
     val expiryDateMillis: Long? = null,
     val notes: String = "",
     val attachment: PickedDocumentDraft? = null,
+    val stagedAttachment: StagedDraftAttachment? = null,
+    val hasSavedDraft: Boolean = false,
+    val isStagingAttachment: Boolean = false,
     val nameError: String? = null,
     val attachmentError: String? = null,
     val dateError: String? = null,
     val saveError: String? = null,
     val isSaving: Boolean = false
-)
+) {
+    fun hasMeaningfulContent(): Boolean =
+        name.isNotBlank() ||
+            documentNumber.isNotBlank() ||
+            issueDateMillis != null ||
+            expiryDateMillis != null ||
+            notes.isNotBlank() ||
+            attachment != null ||
+            stagedAttachment != null
+}
 
 data class CredentialFormUiState(
     val draft: CredentialDraft = CredentialDraft(),
@@ -80,6 +105,8 @@ data class CredentialFormUiState(
 data class AuthSessionUiState(
     val isLoading: Boolean = false,
     val errorMessage: String? = null,
+    val errorEventId: Long = 0L,
+    val lastFailureReason: UnlockFailureReason? = null,
     val infoMessage: String? = null,
     val lockoutRemainingSeconds: Int = 0,
     val recoveryKeyVerified: Boolean = false,
@@ -111,7 +138,8 @@ class VaultViewModel(
     private val profileAuthRepository: ProfileAuthRepository,
     private val keyManager: ProfileKeyManager,
     private val monotonicNowMillis: () -> Long = { SystemClock.elapsedRealtime() },
-    private val onProfileUnlocked: (String) -> Unit = {}
+    private val onProfileUnlocked: (String) -> Unit = {},
+    private val documentDraftStore: EncryptedDocumentDraftStore? = null
 ) : ViewModel() {
 
     val activeProfileId: StateFlow<String> = repository.activeProfileId
@@ -159,9 +187,23 @@ class VaultViewModel(
     private val _pendingRecoveryKey = MutableStateFlow<String?>(null)
     val pendingRecoveryKey: StateFlow<String?> = _pendingRecoveryKey.asStateFlow()
 
+    private val _navEvents = Channel<VaultNavEvent>(Channel.BUFFERED)
+    val navEvents: Flow<VaultNavEvent> = _navEvents.receiveAsFlow()
+
     // Short-lived decrypted DEK held strictly between recovery verification & setting a new secret.
     private var recoveredDekForReset: ByteArray? = null
     private var recoveredProfileId: String? = null
+
+    private val unlockInFlight = AtomicBoolean(false)
+    private var unlockGeneration = 0L
+    private val saveDocumentInFlight = AtomicBoolean(false)
+    private var saveDocumentGeneration = 0L
+    private var errorEventCounter = 0L
+
+    private var systemPickerActive = false
+    private var systemPickerLaunchedAtElapsedMillis: Long? = null
+    private var pendingLockAfterSave = false
+    private var draftPersistJob: Job? = null
 
     private var lastBackgroundedAtElapsedMillis: Long? = null
     private var backgroundAutoLockJob: Job? = null
@@ -170,6 +212,7 @@ class VaultViewModel(
     init {
         viewModelScope.launch {
             repository.ensureInitialized("Personal")
+            documentDraftStore?.cleanupTempFiles()
             _uiState.update { it.copy(initialized = true) }
         }
         viewModelScope.launch {
@@ -196,6 +239,7 @@ class VaultViewModel(
                             )
                         )
                     }
+                    restoreDocumentDraftIfEmpty(unlockedId)
                 }
             }
         }
@@ -376,56 +420,85 @@ class VaultViewModel(
         onUnlocked: () -> Unit,
         onNeedsMigration: (String) -> Unit
     ) {
-        if (_uiState.value.auth.isLoading) return
+        if (!unlockInFlight.compareAndSet(false, true)) return
+        val generation = ++unlockGeneration
+        _uiState.update {
+            it.copy(
+                auth = it.auth.copy(
+                    isLoading = true,
+                    errorMessage = null,
+                    lastFailureReason = null,
+                    infoMessage = null
+                )
+            )
+        }
         viewModelScope.launch {
-            _uiState.update { it.copy(auth = it.auth.copy(isLoading = true, errorMessage = null, infoMessage = null)) }
-            when (val result = profileAuthRepository.unlockWithSecret(profileId, secret.toCharArray())) {
-                is LocalUnlockResult.Unlocked -> {
-                    lockoutCountdownJob?.cancel()
-                    val details = profileAuthRepository.getDecryptedProfileDetails(profileId).getOrNull()
-                    val photo = profileAuthRepository.loadDecryptedProfilePhoto(profileId, details?.photoUriString)
-                    _uiState.update {
-                        it.copy(
-                            auth = AuthSessionUiState(
-                                isLoading = false,
-                                decryptedProfileDetails = details,
-                                activeProfilePhotoBitmap = photo
+            try {
+                when (val result = profileAuthRepository.unlockWithSecret(profileId, secret.toCharArray())) {
+                    is LocalUnlockResult.Unlocked -> {
+                        if (generation != unlockGeneration) {
+                            // A lock or profile switch happened while PBKDF2 was running; discard safely.
+                            profileAuthRepository.lockAll()
+                            return@launch
+                        }
+                        lockoutCountdownJob?.cancel()
+                        val details = profileAuthRepository.getDecryptedProfileDetails(profileId).getOrNull()
+                        val photo = profileAuthRepository.loadDecryptedProfilePhoto(profileId, details?.photoUriString)
+                        _uiState.update {
+                            it.copy(
+                                auth = AuthSessionUiState(
+                                    isLoading = false,
+                                    decryptedProfileDetails = details,
+                                    activeProfilePhotoBitmap = photo
+                                )
                             )
-                        )
+                        }
+                        restoreDocumentDraftIfEmpty(profileId)
+                        onProfileUnlocked(profileId)
+                        onUnlocked()
                     }
-                    onProfileUnlocked(profileId)
-                    onUnlocked()
-                }
-                is LocalUnlockResult.NeedsSecuritySetup -> {
-                    startLegacyMigration(result.profileId)
-                    _uiState.update { it.copy(auth = it.auth.copy(isLoading = false)) }
-                    onNeedsMigration(result.profileId)
-                }
-                is LocalUnlockResult.RateLimited -> {
-                    startLockoutCountdown(result.remainingMillis)
-                    val secs = ((result.remainingMillis + 999L) / 1000L).toInt().coerceAtLeast(1)
-                    _uiState.update {
-                        it.copy(
-                            auth = it.auth.copy(
-                                isLoading = false,
-                                errorMessage = "Too many attempts. Try again in ${secs}s."
+                    is LocalUnlockResult.NeedsSecuritySetup -> {
+                        if (generation != unlockGeneration) return@launch
+                        startLegacyMigration(result.profileId)
+                        _uiState.update { it.copy(auth = it.auth.copy(isLoading = false)) }
+                        onNeedsMigration(result.profileId)
+                    }
+                    is LocalUnlockResult.RateLimited -> {
+                        if (generation != unlockGeneration) return@launch
+                        startLockoutCountdown(result.remainingMillis)
+                        val secs = ((result.remainingMillis + 999L) / 1000L).toInt().coerceAtLeast(1)
+                        val eventId = ++errorEventCounter
+                        _uiState.update {
+                            it.copy(
+                                auth = it.auth.copy(
+                                    isLoading = false,
+                                    errorMessage = "Too many attempts. Try again in ${secs}s.",
+                                    errorEventId = eventId,
+                                    lastFailureReason = UnlockFailureReason.INVALID_PIN_OR_PASSWORD
+                                )
                             )
-                        )
+                        }
                     }
-                }
-                is LocalUnlockResult.Failed -> {
-                    if (result.lockoutMillis > 0L) {
-                        startLockoutCountdown(result.lockoutMillis)
-                    }
-                    _uiState.update {
-                        it.copy(
-                            auth = it.auth.copy(
-                                isLoading = false,
-                                errorMessage = result.message
+                    is LocalUnlockResult.Failed -> {
+                        if (generation != unlockGeneration) return@launch
+                        if (result.lockoutMillis > 0L) {
+                            startLockoutCountdown(result.lockoutMillis)
+                        }
+                        val eventId = ++errorEventCounter
+                        _uiState.update {
+                            it.copy(
+                                auth = it.auth.copy(
+                                    isLoading = false,
+                                    errorMessage = result.message,
+                                    errorEventId = eventId,
+                                    lastFailureReason = result.reason
+                                )
                             )
-                        )
+                        }
                     }
                 }
+            } finally {
+                unlockInFlight.set(false)
             }
         }
     }
@@ -749,15 +822,52 @@ class VaultViewModel(
     }
 
     fun clearAuthMessages() {
-        _uiState.update { it.copy(auth = it.auth.copy(errorMessage = null, infoMessage = null)) }
+        _uiState.update {
+            it.copy(
+                auth = it.auth.copy(
+                    errorMessage = null,
+                    lastFailureReason = null,
+                    infoMessage = null
+                )
+            )
+        }
+    }
+
+    // ---- Scoped System Document Picker Grace ----
+
+    /**
+     * Marks that the Android system document/media picker is being launched for the active
+     * unlocked session. Persists any in-progress document draft encrypted on disk first and grants
+     * a bounded grace window so `ON_STOP` caused by the system picker does not unexpectedly lock
+     * the vault mid-selection. Screen-off ALWAYS overrides this grace period and locks immediately.
+     */
+    fun beginSystemPickerInteraction(elapsedNowMillis: Long = monotonicNowMillis()) {
+        if (unlockedProfileId.value == null) return
+        systemPickerActive = true
+        systemPickerLaunchedAtElapsedMillis = elapsedNowMillis
+        backgroundAutoLockJob?.cancel()
+        backgroundAutoLockJob = null
+        persistDocumentDraftNow()
+    }
+
+    fun endSystemPickerInteraction() {
+        systemPickerActive = false
+        systemPickerLaunchedAtElapsedMillis = null
     }
 
     // ---- App Lock & Lifecycle Auto-Lock ----
 
     fun lockNow() {
+        unlockGeneration++
+        unlockInFlight.set(false)
+        draftPersistJob?.cancel()
+        draftPersistJob = null
         backgroundAutoLockJob?.cancel()
         backgroundAutoLockJob = null
         lastBackgroundedAtElapsedMillis = null
+        systemPickerActive = false
+        systemPickerLaunchedAtElapsedMillis = null
+        pendingLockAfterSave = false
         repository.clearRecentActivity()
         repository.cleanupViewerCache()
         profileAuthRepository.lockAll()
@@ -770,6 +880,7 @@ class VaultViewModel(
                 selectedDocType = null,
                 credentialSearchQuery = "",
                 selectedCredentialCategory = null,
+                // Clear plaintext form from memory WITHOUT deleting any encrypted draft on disk.
                 form = AddDocumentFormState(),
                 credentialForm = CredentialFormUiState(),
                 lastSavedBanner = null,
@@ -781,9 +892,13 @@ class VaultViewModel(
 
     /**
      * Locks immediately when the device screen turns off so an unlocked session DEK can never
-     * remain resident behind a locked display even if lifecycle callbacks arrive late.
+     * remain resident behind a locked display even if lifecycle callbacks arrive late or a system
+     * picker grace window was active.
      */
     fun onScreenOff() {
+        systemPickerActive = false
+        systemPickerLaunchedAtElapsedMillis = null
+        pendingLockAfterSave = false
         if (unlockedProfileId.value != null || _pendingRecoveryKey.value != null || recoveredDekForReset != null) {
             lockNow()
         }
@@ -792,6 +907,44 @@ class VaultViewModel(
     fun onAppBackgrounded(elapsedNowMillis: Long = monotonicNowMillis()) {
         backgroundAutoLockJob?.cancel()
         val activeId = unlockedProfileId.value ?: return
+
+        // Persist any in-progress document metadata encrypted before backgrounding/lock.
+        if (_uiState.value.form.hasMeaningfulContent() && !_uiState.value.form.isSaving) {
+            persistDocumentDraftNow(activeId)
+        }
+
+        // Bounded grace period strictly while an Android system document picker is active.
+        if (systemPickerActive) {
+            val launchedAt = systemPickerLaunchedAtElapsedMillis ?: elapsedNowMillis
+            val elapsed = (elapsedNowMillis - launchedAt).coerceAtLeast(0L)
+            val remainingGrace = SYSTEM_PICKER_MAX_GRACE_MILLIS - elapsed
+            if (remainingGrace > 0L) {
+                lastBackgroundedAtElapsedMillis = elapsedNowMillis
+                backgroundAutoLockJob = viewModelScope.launch {
+                    delay(remainingGrace)
+                    if (systemPickerActive) {
+                        endSystemPickerInteraction()
+                        lockNow()
+                    }
+                }
+                return
+            }
+            endSystemPickerInteraction()
+        }
+
+        // Allow an already-started document encryption/save to complete within a bounded grace window.
+        if (saveDocumentInFlight.get()) {
+            pendingLockAfterSave = true
+            lastBackgroundedAtElapsedMillis = elapsedNowMillis
+            backgroundAutoLockJob = viewModelScope.launch {
+                delay(SAVE_IN_FLIGHT_MAX_GRACE_MILLIS)
+                if (pendingLockAfterSave) {
+                    lockNow()
+                }
+            }
+            return
+        }
+
         val timeout = profileSummaries.value.firstOrNull { it.profileId == activeId }?.autoLockTimeout
             ?: AutoLockTimeout.IMMEDIATELY
         if (timeout == AutoLockTimeout.IMMEDIATELY) {
@@ -809,9 +962,22 @@ class VaultViewModel(
     fun onAppForegrounded(elapsedNowMillis: Long = monotonicNowMillis()) {
         backgroundAutoLockJob?.cancel()
         backgroundAutoLockJob = null
-        val backgroundedAt = lastBackgroundedAtElapsedMillis ?: return
+        pendingLockAfterSave = false
+        val backgroundedAt = lastBackgroundedAtElapsedMillis
         lastBackgroundedAtElapsedMillis = null
         val activeId = unlockedProfileId.value ?: return
+
+        if (systemPickerActive) {
+            val launchedAt = systemPickerLaunchedAtElapsedMillis ?: elapsedNowMillis
+            val elapsedSinceLaunch = (elapsedNowMillis - launchedAt).coerceAtLeast(0L)
+            if (elapsedSinceLaunch >= SYSTEM_PICKER_MAX_GRACE_MILLIS) {
+                endSystemPickerInteraction()
+                lockNow()
+            }
+            return
+        }
+
+        if (backgroundedAt == null) return
         val timeout = profileSummaries.value.firstOrNull { it.profileId == activeId }?.autoLockTimeout
             ?: AutoLockTimeout.IMMEDIATELY
         val elapsedMillis = (elapsedNowMillis - backgroundedAt).coerceAtLeast(0L)
@@ -853,10 +1019,12 @@ class VaultViewModel(
 
     fun onFormNameChange(value: String) {
         _uiState.update { it.copy(form = it.form.copy(name = value, nameError = null, saveError = null)) }
+        schedulePersistDocumentDraft()
     }
 
     fun onFormCategorySelected(category: DocumentCategory) {
         _uiState.update { it.copy(form = it.form.copy(category = category, saveError = null)) }
+        schedulePersistDocumentDraft()
     }
 
     fun onFormTypeSelected(type: DocumentType) {
@@ -869,32 +1037,224 @@ class VaultViewModel(
                 )
             )
         }
+        schedulePersistDocumentDraft()
     }
 
     fun onFormDocumentNumberChange(value: String) {
         _uiState.update { it.copy(form = it.form.copy(documentNumber = value.take(40), saveError = null)) }
+        schedulePersistDocumentDraft()
     }
 
     fun onFormIssueDateSelected(millis: Long?) {
         _uiState.update { it.copy(form = it.form.copy(issueDateMillis = millis, dateError = null, saveError = null)) }
+        schedulePersistDocumentDraft()
     }
 
     fun onFormExpiryDateSelected(millis: Long?) {
         _uiState.update { it.copy(form = it.form.copy(expiryDateMillis = millis, dateError = null, saveError = null)) }
+        schedulePersistDocumentDraft()
     }
 
     fun onFormNotesChange(value: String) {
         _uiState.update { it.copy(form = it.form.copy(notes = value.take(500), saveError = null)) }
+        schedulePersistDocumentDraft()
     }
 
-    fun onFormAttachmentPicked(draft: PickedDocumentDraft?) {
+    fun onFormAttachmentPicked(draft: PickedDocumentDraft?, contentResolver: ContentResolver? = null) {
         _uiState.update {
-            it.copy(form = it.form.copy(attachment = draft, attachmentError = null, saveError = null))
+            it.copy(
+                form = it.form.copy(
+                    attachment = draft,
+                    stagedAttachment = if (draft == null) null else it.form.stagedAttachment,
+                    isStagingAttachment = draft != null && contentResolver != null && documentDraftStore != null,
+                    attachmentError = null,
+                    saveError = null
+                )
+            )
+        }
+        if (draft == null) {
+            removeStagedDraftAttachment()
+            return
+        }
+        if (contentResolver != null && documentDraftStore != null) {
+            val profileId = unlockedProfileId.value ?: return
+            if (profileId != activeProfileId.value) return
+            viewModelScope.launch {
+                val stageResult = runCatching {
+                    keyManager.withProfileKey(profileId) { dek ->
+                        // Note: stageAttachmentFromUri is suspend; copy DEK locally and zero in finally.
+                        dek.copyOf()
+                    }
+                }.mapCatching { dekCopy ->
+                    try {
+                        documentDraftStore.stageAttachmentFromUri(
+                            profileId = profileId,
+                            dekBytes = dekCopy,
+                            contentResolver = contentResolver,
+                            picked = draft
+                        ).getOrThrow()
+                    } finally {
+                        dekCopy.fill(0)
+                    }
+                }
+                stageResult.fold(
+                    onSuccess = { staged ->
+                        if (unlockedProfileId.value == profileId) {
+                            _uiState.update {
+                                it.copy(
+                                    form = it.form.copy(
+                                        stagedAttachment = staged,
+                                        isStagingAttachment = false,
+                                        hasSavedDraft = true,
+                                        attachmentError = null
+                                    )
+                                )
+                            }
+                            persistDocumentDraftNow(profileId)
+                        }
+                    },
+                    onFailure = { error ->
+                        if (unlockedProfileId.value == profileId) {
+                            _uiState.update {
+                                it.copy(
+                                    form = it.form.copy(
+                                        isStagingAttachment = false,
+                                        saveError = "Attachment selected, but encrypted draft staging failed: ${error.message ?: "storage error"}"
+                                    )
+                                )
+                            }
+                        }
+                    }
+                )
+            }
+        } else {
+            schedulePersistDocumentDraft()
         }
     }
 
     fun onFormAttachmentRemoved() {
-        _uiState.update { it.copy(form = it.form.copy(attachment = null, saveError = null)) }
+        _uiState.update {
+            it.copy(
+                form = it.form.copy(
+                    attachment = null,
+                    stagedAttachment = null,
+                    isStagingAttachment = false,
+                    saveError = null
+                )
+            )
+        }
+        removeStagedDraftAttachment()
+    }
+
+    fun discardDocumentDraft() {
+        draftPersistJob?.cancel()
+        draftPersistJob = null
+        val profileId = activeProfileId.value
+        _uiState.update { it.copy(form = AddDocumentFormState()) }
+        if (profileId.isNotBlank() && documentDraftStore != null) {
+            viewModelScope.launch {
+                documentDraftStore.deleteDraft(profileId)
+            }
+        }
+    }
+
+    private fun removeStagedDraftAttachment() {
+        val profileId = unlockedProfileId.value ?: activeProfileId.value
+        if (profileId.isBlank() || documentDraftStore == null) return
+        viewModelScope.launch {
+            documentDraftStore.removeStagedAttachment(profileId)
+            if (_uiState.value.form.hasMeaningfulContent()) {
+                persistDocumentDraftNow(profileId)
+            } else {
+                documentDraftStore.deleteDraft(profileId)
+                _uiState.update { it.copy(form = it.form.copy(hasSavedDraft = false)) }
+            }
+        }
+    }
+
+    private fun schedulePersistDocumentDraft() {
+        if (documentDraftStore == null) return
+        val profileId = unlockedProfileId.value ?: return
+        if (profileId != activeProfileId.value) return
+        draftPersistJob?.cancel()
+        draftPersistJob = viewModelScope.launch {
+            delay(250L)
+            persistDocumentDraftInternal(profileId)
+        }
+    }
+
+    private fun persistDocumentDraftNow(targetProfileId: String = activeProfileId.value) {
+        if (documentDraftStore == null) return
+        if (targetProfileId.isBlank() || unlockedProfileId.value != targetProfileId) return
+        draftPersistJob?.cancel()
+        draftPersistJob = viewModelScope.launch {
+            persistDocumentDraftInternal(targetProfileId)
+        }
+    }
+
+    private suspend fun persistDocumentDraftInternal(profileId: String) {
+        val store = documentDraftStore ?: return
+        val form = _uiState.value.form
+        if (form.isSaving) return
+        if (!form.hasMeaningfulContent()) {
+            store.deleteDraft(profileId)
+            _uiState.update { it.copy(form = it.form.copy(hasSavedDraft = false)) }
+            return
+        }
+        val payload = DocumentDraftPayload(
+            name = form.name,
+            category = form.category,
+            type = form.type,
+            documentNumber = form.documentNumber,
+            issueDateMillis = form.issueDateMillis,
+            expiryDateMillis = form.expiryDateMillis,
+            notes = form.notes,
+            stagedAttachment = form.stagedAttachment
+        )
+        val dekCopy = runCatching {
+            keyManager.withProfileKey(profileId) { dek -> dek.copyOf() }
+        }.getOrNull() ?: return
+        try {
+            val saved = store.saveDraftMetadata(profileId, dekCopy, payload)
+            if (saved.isSuccess && unlockedProfileId.value == profileId) {
+                _uiState.update { it.copy(form = it.form.copy(hasSavedDraft = true)) }
+            }
+        } finally {
+            dekCopy.fill(0)
+        }
+    }
+
+    private suspend fun restoreDocumentDraftIfEmpty(profileId: String) {
+        val store = documentDraftStore ?: return
+        val currentForm = _uiState.value.form
+        if (currentForm.isSaving || currentForm.hasMeaningfulContent()) return
+        val dekCopy = runCatching {
+            keyManager.withProfileKey(profileId) { dek -> dek.copyOf() }
+        }.getOrNull() ?: return
+        val loaded = try {
+            store.loadDraft(profileId, dekCopy)
+        } finally {
+            dekCopy.fill(0)
+        } ?: return
+
+        if (unlockedProfileId.value == profileId && !_uiState.value.form.hasMeaningfulContent()) {
+            _uiState.update {
+                it.copy(
+                    form = AddDocumentFormState(
+                        name = loaded.name,
+                        category = loaded.category,
+                        type = loaded.type,
+                        documentNumber = loaded.documentNumber,
+                        issueDateMillis = loaded.issueDateMillis,
+                        expiryDateMillis = loaded.expiryDateMillis,
+                        notes = loaded.notes,
+                        attachment = null,
+                        stagedAttachment = loaded.stagedAttachment,
+                        hasSavedDraft = true
+                    )
+                )
+            }
+        }
     }
 
     fun dismissSavedBanner() {
@@ -1071,7 +1431,7 @@ class VaultViewModel(
 
     fun saveDocument(
         contentResolver: ContentResolver,
-        onSaved: (VaultDocument) -> Unit
+        onSaved: (VaultDocument) -> Unit = {}
     ) {
         val currentForm = _uiState.value.form
         if (currentForm.isSaving) return
@@ -1079,7 +1439,12 @@ class VaultViewModel(
         val trimmedName = currentForm.name.trim()
         val nameErr = if (trimmedName.isEmpty()) "Document name is required." else null
         val attachment = currentForm.attachment
-        val attachmentErr = if (attachment == null) "Please attach a PDF or image before saving." else null
+        val stagedAttachment = currentForm.stagedAttachment
+        val attachmentErr = if (attachment == null && stagedAttachment == null) {
+            "Please attach a PDF or image before saving."
+        } else {
+            null
+        }
         val dateErr = if (currentForm.issueDateMillis != null && currentForm.expiryDateMillis != null &&
             currentForm.expiryDateMillis < currentForm.issueDateMillis
         ) {
@@ -1101,44 +1466,84 @@ class VaultViewModel(
             return
         }
 
+        if (!saveDocumentInFlight.compareAndSet(false, true)) return
+        val saveToken = ++saveDocumentGeneration
         val profileId = activeProfileId.value
-        val validAttachment = attachment ?: return
+        val snapshot = currentForm
+
+        // Flip saving state synchronously to prevent rapid double-tap duplicate imports.
+        _uiState.update { it.copy(form = it.form.copy(isSaving = true, saveError = null)) }
 
         viewModelScope.launch {
-            _uiState.update { it.copy(form = it.form.copy(isSaving = true, saveError = null)) }
-            val result = repository.importAndSaveDocument(
-                profileId = profileId,
-                name = trimmedName,
-                category = currentForm.category,
-                type = currentForm.type,
-                documentNumber = currentForm.documentNumber.trim(),
-                issueDateMillis = currentForm.issueDateMillis,
-                expiryDateMillis = currentForm.expiryDateMillis,
-                notes = currentForm.notes.trim(),
-                contentResolver = contentResolver,
-                attachment = validAttachment
-            )
-            result.fold(
-                onSuccess = { saved ->
-                    _uiState.update {
-                        it.copy(
-                            form = AddDocumentFormState(),
-                            lastSavedBanner = "\"${saved.name}\" encrypted and saved locally."
+            try {
+                val stagedFile = stagedAttachment?.let { documentDraftStore?.getStagedAttachmentFile(profileId) }
+                val result = when {
+                    stagedAttachment != null && stagedFile != null -> {
+                        repository.importAndSaveStagedDocument(
+                            profileId = profileId,
+                            name = trimmedName,
+                            category = snapshot.category,
+                            type = snapshot.type,
+                            documentNumber = snapshot.documentNumber.trim(),
+                            issueDateMillis = snapshot.issueDateMillis,
+                            expiryDateMillis = snapshot.expiryDateMillis,
+                            notes = snapshot.notes.trim(),
+                            stagedEncryptedFile = stagedFile,
+                            attachment = stagedAttachment
                         )
                     }
-                    onSaved(saved)
-                },
-                onFailure = { error ->
-                    _uiState.update {
-                        it.copy(
-                            form = it.form.copy(
-                                isSaving = false,
-                                saveError = error.message ?: "Unable to encrypt and save document."
-                            )
+                    attachment != null -> {
+                        repository.importAndSaveDocument(
+                            profileId = profileId,
+                            name = trimmedName,
+                            category = snapshot.category,
+                            type = snapshot.type,
+                            documentNumber = snapshot.documentNumber.trim(),
+                            issueDateMillis = snapshot.issueDateMillis,
+                            expiryDateMillis = snapshot.expiryDateMillis,
+                            notes = snapshot.notes.trim(),
+                            contentResolver = contentResolver,
+                            attachment = attachment
                         )
+                    }
+                    else -> {
+                        Result.failure(IllegalStateException("Attached draft file is missing. Please re-select the PDF or image."))
                     }
                 }
-            )
+                result.fold(
+                    onSuccess = { saved ->
+                        draftPersistJob?.cancel()
+                        draftPersistJob = null
+                        documentDraftStore?.deleteDraft(profileId)
+                        _uiState.update {
+                            it.copy(
+                                form = AddDocumentFormState(),
+                                lastSavedBanner = "\"${saved.name}\" encrypted and saved locally."
+                            )
+                        }
+                        _navEvents.trySend(VaultNavEvent.DocumentSaved(saved.id, saveToken))
+                        onSaved(saved)
+                    },
+                    onFailure = { error ->
+                        _uiState.update {
+                            it.copy(
+                                form = it.form.copy(
+                                    isSaving = false,
+                                    saveError = error.message ?: "Unable to encrypt and save document."
+                                )
+                            )
+                        }
+                    }
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } finally {
+                saveDocumentInFlight.set(false)
+                if (pendingLockAfterSave) {
+                    pendingLockAfterSave = false
+                    lockNow()
+                }
+            }
         }
     }
 
@@ -1354,6 +1759,7 @@ class VaultViewModel(
                     val result = repository.deleteProfileWithReport(profileId)
                     if (result is ProfileDeletionResult.Success) {
                         profileAuthRepository.deleteProfilePhoto(profileId)
+                        documentDraftStore?.deleteDraft(profileId)
                         repository.cleanupViewerCache()
                         if (unlockedProfileId.value == profileId || activeProfileId.value == profileId) {
                             lockNow()
@@ -1394,6 +1800,7 @@ class VaultViewModel(
             repository.deleteProfile(profileId).fold(
                 onSuccess = {
                     profileAuthRepository.deleteProfilePhoto(profileId)
+                    documentDraftStore?.deleteDraft(profileId)
                     repository.cleanupViewerCache()
                     if (unlockedProfileId.value == profileId || activeProfileId.value == profileId) {
                         lockNow()
@@ -1433,6 +1840,8 @@ class VaultViewModel(
     }
 
     companion object {
+        const val SYSTEM_PICKER_MAX_GRACE_MILLIS = 120_000L
+        const val SAVE_IN_FLIGHT_MAX_GRACE_MILLIS = 30_000L
         private val resumeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
         fun factory(context: Context): ViewModelProvider.Factory {
@@ -1450,7 +1859,8 @@ class VaultViewModel(
                             resumeScope.launch {
                                 container.scheduler.resumePendingBackupIfNeeded(profileId)
                             }
-                        }
+                        },
+                        documentDraftStore = container.documentDraftStore
                     ) as T
                 }
             }

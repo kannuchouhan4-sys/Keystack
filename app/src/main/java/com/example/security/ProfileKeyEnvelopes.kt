@@ -27,6 +27,12 @@ import org.json.JSONObject
  * Raw PINs, passwords, recovery secrets, and derived wrapping keys are NEVER stored or logged,
  * and temporary buffers are zeroed in `finally` blocks.
  */
+class InvalidSecretException(message: String, cause: Throwable? = null) :
+    VaultCryptoException(message, cause)
+
+class CorruptedEnvelopeException(message: String, cause: Throwable? = null) :
+    VaultCryptoException(message, cause)
+
 object ProfileKeyEnvelopes {
 
     const val ENVELOPE_VERSION: Int = 1
@@ -206,13 +212,13 @@ object ProfileKeyEnvelopes {
         val json = try {
             JSONObject(envelopeJson)
         } catch (e: Exception) {
-            throw VaultCryptoException("Authentication envelope is corrupted.", e)
+            throw CorruptedEnvelopeException("Authentication envelope is corrupted.", e)
         }
         val version = json.optInt("ver", -1)
         return when (version) {
             ENVELOPE_VERSION -> unwrapDekWithSecretV1(profileId, secretChars, json)
             ENVELOPE_VERSION_HW_V2 -> unwrapDekWithSecretV2(profileId, secretChars, json, pinHardwareKeyCipher)
-            else -> throw VaultCryptoException("Unsupported authentication envelope version.")
+            else -> throw CorruptedEnvelopeException("Unsupported authentication envelope version.")
         }
     }
 
@@ -223,18 +229,18 @@ object ProfileKeyEnvelopes {
     ): ByteArray {
         val alg = json.optString("alg", "")
         if (alg != KDF_PBKDF2_HMAC_SHA256) {
-            throw VaultCryptoException("Unsupported key derivation algorithm.")
+            throw CorruptedEnvelopeException("Unsupported key derivation algorithm.")
         }
         val iterations = json.optInt("iterations", 0)
         if (iterations !in MIN_ACCEPTED_PBKDF2_ITERATIONS..MAX_ACCEPTED_PBKDF2_ITERATIONS) {
-            throw VaultCryptoException("Invalid key derivation parameters.")
+            throw CorruptedEnvelopeException("Invalid key derivation parameters.")
         }
 
         val salt = decodeField(json, "saltB64")
         val nonce = decodeField(json, "nonceB64")
         val ciphertext = decodeField(json, "ctB64")
         if (salt.size < 12 || nonce.size != NONCE_LENGTH_BYTES || ciphertext.size <= GCM_TAG_BITS / 8) {
-            throw VaultCryptoException("Authentication envelope metadata is invalid.")
+            throw CorruptedEnvelopeException("Authentication envelope metadata is invalid.")
         }
 
         return decryptInnerPinPayload(profileId, ENVELOPE_VERSION, secretChars, salt, iterations, nonce, ciphertext)
@@ -248,7 +254,7 @@ object ProfileKeyEnvelopes {
     ): ByteArray {
         val alg = json.optString("alg", "")
         if (alg != KDF_PBKDF2_HW_V2 || !json.optBoolean("hwBound", false)) {
-            throw VaultCryptoException("Unsupported hardware PIN envelope configuration.")
+            throw CorruptedEnvelopeException("Unsupported hardware PIN envelope configuration.")
         }
         if (pinHardwareKeyCipher == null) {
             throw PinHardwareUnavailableException(
@@ -257,13 +263,13 @@ object ProfileKeyEnvelopes {
         }
         val iterations = json.optInt("iterations", 0)
         if (iterations !in MIN_ACCEPTED_PBKDF2_ITERATIONS..MAX_ACCEPTED_PBKDF2_ITERATIONS) {
-            throw VaultCryptoException("Invalid key derivation parameters.")
+            throw CorruptedEnvelopeException("Invalid key derivation parameters.")
         }
         val salt = decodeField(json, "saltB64")
         val hwIv = decodeField(json, "hwIvB64")
         val outerCt = decodeField(json, "ctB64")
         if (salt.size < 12 || hwIv.size !in 12..16 || outerCt.size <= GCM_TAG_BITS / 8) {
-            throw VaultCryptoException("Hardware PIN envelope metadata is invalid.")
+            throw CorruptedEnvelopeException("Hardware PIN envelope metadata is invalid.")
         }
 
         val innerPayload = pinHardwareKeyCipher.unwrap(
@@ -275,7 +281,7 @@ object ProfileKeyEnvelopes {
         return try {
             val minInner = NONCE_LENGTH_BYTES + KEY_LENGTH_BYTES + (GCM_TAG_BITS / 8)
             if (innerPayload.size < minInner) {
-                throw VaultCryptoException("Inner PIN envelope is corrupted.")
+                throw CorruptedEnvelopeException("Inner PIN envelope is corrupted.")
             }
             val nonce = innerPayload.copyOfRange(0, NONCE_LENGTH_BYTES)
             val ciphertext = innerPayload.copyOfRange(NONCE_LENGTH_BYTES, innerPayload.size)
@@ -314,11 +320,11 @@ object ProfileKeyEnvelopes {
             val dek = cipher.doFinal(ciphertext)
             if (dek.size != KEY_LENGTH_BYTES) {
                 dek.fill(0)
-                throw VaultCryptoException("Unwrapped DEK has invalid length.")
+                throw CorruptedEnvelopeException("Unwrapped DEK has invalid length.")
             }
             dek
         } catch (e: AEADBadTagException) {
-            throw VaultCryptoException("Incorrect PIN or password.", e)
+            throw InvalidSecretException("Incorrect PIN or password.", e)
         } catch (e: VaultCryptoException) {
             throw e
         } catch (e: Exception) {
@@ -589,11 +595,11 @@ object ProfileKeyEnvelopes {
 
     private fun decodeField(json: JSONObject, key: String): ByteArray {
         val b64 = json.optString(key, "")
-        if (b64.isEmpty()) throw VaultCryptoException("Missing field in key envelope.")
+        if (b64.isEmpty()) throw CorruptedEnvelopeException("Missing field in key envelope.")
         return try {
             Base64.decode(b64, Base64.NO_WRAP)
         } catch (e: Exception) {
-            throw VaultCryptoException("Invalid Base64 in key envelope.", e)
+            throw CorruptedEnvelopeException("Invalid Base64 in key envelope.", e)
         }
     }
 

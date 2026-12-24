@@ -137,6 +137,21 @@ interface DocumentRepository {
         attachment: PickedDocumentDraft
     ): Result<VaultDocument>
 
+    suspend fun importAndSaveStagedDocument(
+        profileId: String,
+        name: String,
+        category: DocumentCategory,
+        type: DocumentType,
+        documentNumber: String,
+        issueDateMillis: Long?,
+        expiryDateMillis: Long?,
+        notes: String,
+        stagedEncryptedFile: File,
+        attachment: StagedDraftAttachment
+    ): Result<VaultDocument> = Result.failure(
+        UnsupportedOperationException("Staged draft import is not supported by this repository.")
+    )
+
     suspend fun updateDocumentMetadata(
         profileId: String,
         documentId: String,
@@ -799,9 +814,11 @@ class EncryptedDocumentRepository(
             }
             Result.success(savedDoc)
         } catch (ce: CancellationException) {
-            runCatching { tempEncryptedFile?.delete() }
-            if (finalFileInstalledByUs) {
-                runCatching { finalEncryptedFile?.delete() }
+            withContext(NonCancellable) {
+                runCatching { tempEncryptedFile?.delete() }
+                if (finalFileInstalledByUs) {
+                    runCatching { finalEncryptedFile?.delete() }
+                }
             }
             throw ce
         } catch (e: Exception) {
@@ -809,6 +826,178 @@ class EncryptedDocumentRepository(
             runCatching { tempEncryptedFile?.delete() }
             if (finalFileInstalledByUs) {
                 runCatching { finalEncryptedFile?.delete() }
+            }
+            Result.failure(e)
+        }
+    }
+
+    override suspend fun importAndSaveStagedDocument(
+        profileId: String,
+        name: String,
+        category: DocumentCategory,
+        type: DocumentType,
+        documentNumber: String,
+        issueDateMillis: Long?,
+        expiryDateMillis: Long?,
+        notes: String,
+        stagedEncryptedFile: File,
+        attachment: StagedDraftAttachment
+    ): Result<VaultDocument> = withContext(Dispatchers.IO) {
+        val documentId = UUID.randomUUID().toString()
+        val encryptedFileName = "${UUID.randomUUID()}.enc"
+        val profileDir = profileStorageDir(profileId)
+        var tempEncryptedFile: File? = null
+        var finalEncryptedFile: File? = null
+        var finalFileInstalledByUs = false
+        var dbCommitted = false
+
+        try {
+            if (!isSupportedMimeType(attachment.mimeType)) {
+                return@withContext Result.failure(
+                    IOException("Unsupported file format (${attachment.mimeType}). Please select a PDF or image.")
+                )
+            }
+            if (!stagedEncryptedFile.isFile || stagedEncryptedFile.length() <= 0L) {
+                return@withContext Result.failure(
+                    IOException("Staged draft attachment is missing. Please re-select the PDF or image.")
+                )
+            }
+            if (attachment.sizeBytes > VaultStorageNotices.MAX_IMPORT_SIZE_BYTES) {
+                return@withContext Result.failure(
+                    IOException("File exceeds the 100 MB import limit.")
+                )
+            }
+            if (!profileDir.exists() && !profileDir.mkdirs()) {
+                return@withContext Result.failure(IOException("Unable to create private vault directory."))
+            }
+
+            val tmpFile = File(profileDir, "${UUID.randomUUID()}.tmp")
+            val destFile = File(profileDir, encryptedFileName)
+            tempEncryptedFile = tmpFile
+            finalEncryptedFile = destFile
+
+            val originalPlaintextSizeBytes: Long = keyManager.withProfileKey(profileId) { dek ->
+                stagedEncryptedFile.inputStream().use { input ->
+                    FileOutputStream(tmpFile).use { output ->
+                        val written = VaultCryptoEngine.reencryptStream(
+                            keyBytes = dek,
+                            input = input,
+                            output = output,
+                            profileId = profileId,
+                            sourceDocumentId = EncryptedDocumentDraftStore.draftAttachmentAadId(attachment.stagingId),
+                            targetDocumentId = documentId
+                        )
+                        output.flush()
+                        output.fd.sync()
+                        written
+                    }
+                }
+            }
+
+            if (originalPlaintextSizeBytes <= 0L) {
+                throw IOException("Staged attachment is empty.")
+            }
+            if (originalPlaintextSizeBytes > VaultStorageNotices.MAX_IMPORT_SIZE_BYTES) {
+                throw IOException("File exceeds the 100 MB import limit.")
+            }
+
+            val callerContext = coroutineContext
+            installEncryptedFileDurably(
+                sourceTempFile = tmpFile,
+                destFile = destFile,
+                parentDir = profileDir,
+                renamer = fileRenamer,
+                deleter = fileDeleter,
+                directorySyncer = journalDirectorySyncer,
+                checkCancelled = { callerContext.ensureActive() }
+            )
+            finalFileInstalledByUs = true
+            tempEncryptedFile = null
+
+            val now = System.currentTimeMillis()
+            val domainAttachment = DocumentAttachment(
+                displayName = attachment.displayName,
+                mimeType = attachment.mimeType,
+                sizeBytes = originalPlaintextSizeBytes,
+                encryptedFileName = encryptedFileName
+            )
+            val metadataJson = serializeMetadata(
+                name = name,
+                category = category,
+                type = type,
+                documentNumber = documentNumber,
+                issueDateMillis = issueDateMillis,
+                expiryDateMillis = expiryDateMillis,
+                notes = notes,
+                attachment = domainAttachment
+            )
+            val plaintextMetadataBytes = metadataJson.toByteArray(StandardCharsets.UTF_8)
+            val encryptedMetadataBytes = try {
+                keyManager.withProfileKey(profileId) { dek ->
+                    VaultCryptoEngine.encryptBytes(
+                        keyBytes = dek,
+                        plaintext = plaintextMetadataBytes,
+                        associatedData = VaultCryptoEngine.metadataAad(profileId, documentId)
+                    )
+                }
+            } finally {
+                plaintextMetadataBytes.fill(0)
+            }
+
+            val entity = EncryptedDocumentEntity(
+                documentId = documentId,
+                profileId = profileId,
+                encryptedMetadataBase64 = Base64.encodeToString(encryptedMetadataBytes, Base64.NO_WRAP),
+                encryptedFileName = encryptedFileName,
+                createdAtMillis = now,
+                updatedAtMillis = now,
+                encryptionVersion = VaultCryptoEngine.ENCRYPTION_VERSION
+            )
+
+            documentDao.upsertDocument(entity)
+            dbCommitted = true
+
+            val savedDoc = VaultDocument(
+                id = documentId,
+                profileId = profileId,
+                name = name,
+                category = category,
+                type = type,
+                documentNumber = documentNumber,
+                issueDateMillis = issueDateMillis,
+                expiryDateMillis = expiryDateMillis,
+                notes = notes,
+                attachment = domainAttachment,
+                createdAtMillis = now,
+                updatedAtMillis = now,
+                encryptionVersion = VaultCryptoEngine.ENCRYPTION_VERSION
+            )
+            _recentActivity.update { list ->
+                listOf(
+                    VaultActivityEntry(
+                        title = "Encrypted & saved $name",
+                        subtitle = "${domainAttachment.fileTypeBadge()} · ${category.label}",
+                        documentId = documentId
+                    )
+                ) + list
+            }
+            Result.success(savedDoc)
+        } catch (ce: CancellationException) {
+            if (!dbCommitted) {
+                withContext(NonCancellable) {
+                    runCatching { tempEncryptedFile?.delete() }
+                    if (finalFileInstalledByUs) {
+                        runCatching { finalEncryptedFile?.delete() }
+                    }
+                }
+            }
+            throw ce
+        } catch (e: Exception) {
+            if (!dbCommitted) {
+                runCatching { tempEncryptedFile?.delete() }
+                if (finalFileInstalledByUs) {
+                    runCatching { finalEncryptedFile?.delete() }
+                }
             }
             Result.failure(e)
         }

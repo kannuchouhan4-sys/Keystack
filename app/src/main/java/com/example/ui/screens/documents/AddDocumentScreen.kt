@@ -98,7 +98,10 @@ fun AddDocumentScreen(
     onAttachmentPicked: (PickedDocumentDraft?) -> Unit,
     onAttachmentRemoved: () -> Unit,
     onSaveClick: () -> Unit,
-    onBackClick: () -> Unit
+    onBackClick: () -> Unit,
+    onSystemPickerLaunched: () -> Unit = {},
+    onSystemPickerReturned: () -> Unit = {},
+    onDiscardDraft: () -> Unit = {}
 ) {
     val context = LocalContext.current
     var showCategorySheet by rememberSaveable { mutableStateOf(false) }
@@ -110,6 +113,7 @@ fun AddDocumentScreen(
     val documentPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
+        onSystemPickerReturned()
         if (uri != null) {
             val draft = EncryptedDocumentRepository.resolvePickedDocument(context.contentResolver, uri)
             when {
@@ -154,6 +158,46 @@ fun AddDocumentScreen(
                     .padding(vertical = VaultSpacing.Md)
             ) {
                 VaultStorageNoticeCard(message = VaultStorageNotices.ENCRYPTED_LOCAL_INFO)
+
+                if (form.hasSavedDraft && form.hasMeaningfulContent()) {
+                    Spacer(modifier = Modifier.height(VaultSpacing.Sm))
+                    Surface(
+                        shape = VaultShapes.Card,
+                        color = VaultTheme.colors.accentSoftContainer,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("add_doc_draft_banner")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Encrypted draft saved on this device.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(
+                                onClick = {
+                                    pickerError = null
+                                    onDiscardDraft()
+                                },
+                                enabled = !form.isSaving,
+                                modifier = Modifier.testTag("add_doc_discard_draft_button")
+                            ) {
+                                Text(
+                                    text = "Discard",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = VaultTheme.colors.error
+                                )
+                            }
+                        }
+                    }
+                }
 
                 Spacer(modifier = Modifier.height(VaultSpacing.Lg))
 
@@ -276,7 +320,12 @@ fun AddDocumentScreen(
                     )
                     Spacer(modifier = Modifier.height(VaultSpacing.Md))
 
-                    if (form.attachment != null) {
+                    val displayAttachmentName = form.stagedAttachment?.displayName ?: form.attachment?.displayName
+                    val displayAttachmentMime = form.stagedAttachment?.mimeType ?: form.attachment?.mimeType
+                    val displayAttachmentSize = form.stagedAttachment?.sizeBytes ?: form.attachment?.sizeBytes
+                    val hasAttachment = displayAttachmentName != null && displayAttachmentMime != null
+
+                    if (hasAttachment) {
                         Surface(
                             shape = VaultShapes.Card,
                             color = VaultTheme.colors.surfaceElevated,
@@ -297,14 +346,19 @@ fun AddDocumentScreen(
                                 Spacer(modifier = Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = form.attachment.displayName,
+                                        text = displayAttachmentName,
                                         style = MaterialTheme.typography.titleSmall,
                                         color = MaterialTheme.colorScheme.onSurface,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
+                                    val statusSuffix = when {
+                                        form.isStagingAttachment -> " · Encrypting draft..."
+                                        form.stagedAttachment != null -> " · Staged encrypted"
+                                        else -> ""
+                                    }
                                     Text(
-                                        text = "${form.attachment.mimeType} · ${formatFileSize(form.attachment.sizeBytes)}",
+                                        text = "$displayAttachmentMime · ${formatFileSize(displayAttachmentSize)}$statusSuffix",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 1,
@@ -328,10 +382,11 @@ fun AddDocumentScreen(
                     }
 
                     VaultOutlinedButton(
-                        text = if (form.attachment == null) "Select PDF or Image" else "Replace File",
+                        text = if (!hasAttachment) "Select PDF or Image" else "Replace File",
                         leadingIcon = Icons.Outlined.UploadFile,
-                        enabled = !form.isSaving,
+                        enabled = !form.isSaving && !form.isStagingAttachment,
                         onClick = {
+                            onSystemPickerLaunched()
                             documentPickerLauncher.launch(arrayOf("application/pdf", "image/*"))
                         },
                         height = 50.dp,
@@ -369,11 +424,15 @@ fun AddDocumentScreen(
                 Spacer(modifier = Modifier.height(VaultSpacing.Xl))
 
                 VaultButton(
-                    text = if (form.isSaving) "Encrypting & Saving..." else "Encrypt & Save Document",
-                    loading = form.isSaving,
-                    enabled = !form.isSaving,
+                    text = when {
+                        form.isSaving -> "Encrypting & Saving..."
+                        form.isStagingAttachment -> "Staging Encrypted Draft..."
+                        else -> "Encrypt & Save Document"
+                    },
+                    loading = form.isSaving || form.isStagingAttachment,
+                    enabled = !form.isSaving && !form.isStagingAttachment,
                     onClick = onSaveClick,
-                    showArrow = !form.isSaving,
+                    showArrow = !form.isSaving && !form.isStagingAttachment,
                     modifier = Modifier.testTag("add_doc_save_button")
                 )
 

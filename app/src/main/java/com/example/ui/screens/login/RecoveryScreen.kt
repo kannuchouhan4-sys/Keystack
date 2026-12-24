@@ -268,7 +268,7 @@ fun RecoveryScreen(
                             VaultPinDotsField(
                                 value = newSecret,
                                 onValueChange = {
-                                    newSecret = it.filter { ch -> ch.isDigit() }.take(6)
+                                    newSecret = it.filter { ch -> ch in '0'..'9' }.take(6)
                                     localError = null
                                 },
                                 isError = errorToShow != null,
@@ -284,7 +284,7 @@ fun RecoveryScreen(
                             VaultPinDotsField(
                                 value = confirmSecret,
                                 onValueChange = {
-                                    confirmSecret = it.filter { ch -> ch.isDigit() }.take(6)
+                                    confirmSecret = it.filter { ch -> ch in '0'..'9' }.take(6)
                                     localError = null
                                 },
                                 isError = errorToShow != null,

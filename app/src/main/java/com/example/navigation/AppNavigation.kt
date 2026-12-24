@@ -14,6 +14,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -75,6 +76,7 @@ import com.example.viewmodel.BackupViewModel
 import com.example.viewmodel.LoginViewModel
 import com.example.viewmodel.RegistrationUiState
 import com.example.viewmodel.RegistrationViewModel
+import com.example.viewmodel.VaultNavEvent
 import com.example.viewmodel.VaultViewModel
 
 /**
@@ -123,14 +125,35 @@ fun AppNavigation(
     val backupState by backupViewModel.uiState.collectAsStateWithLifecycle()
     var pendingOpenBackupAfterUnlock by rememberSaveable { mutableStateOf(false) }
     val lifecycleOwner = LocalLifecycleOwner.current
-    val activeProfileSummary = profileSummaries.firstOrNull { it.profileId == activeProfileId }
-        ?: profileSummaries.firstOrNull()
+    val activeProfileSummary = if (activeProfileId.isNotBlank()) {
+        profileSummaries.firstOrNull { it.profileId == activeProfileId }
+    } else {
+        profileSummaries.firstOrNull()
+    }
     val effectiveUnlocked = unlockedProfileId != null && unlockedProfileId == activeProfileId
     val activeProfilesCount = profileSummaries.size.coerceAtLeast(1)
 
     // Safely restore encrypted Supabase account session without unlocking any local vault profile.
     LaunchedEffect(Unit) {
         authViewModel.restoreSession()
+    }
+
+    // Consume single-shot navigation events strictly while STARTED to prevent duplicate pushes.
+    LaunchedEffect(lifecycleOwner, navController, vaultViewModel) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            vaultViewModel.navEvents.collect { event ->
+                when (event) {
+                    is VaultNavEvent.DocumentSaved -> {
+                        if (navController.currentDestination?.route == AppRoutes.ADD_DOCUMENT) {
+                            navController.navigate(AppRoutes.DOCUMENTS) {
+                                popUpTo(AppRoutes.ADD_DOCUMENT) { inclusive = true }
+                                launchSingleTop = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // Lifecycle observer enforcing real background auto-lock timeout
@@ -191,18 +214,18 @@ fun AppNavigation(
         RegistrationUiState()
     }
 
-    // Unified route-aware motion choreography honoring system reduced motion.
-    val resolveEnter: (String?, String?) -> EnterTransition = { from, to ->
-        VaultMotion.resolveEnterTransition(from, to, reducedMotion)
+    // Unified route-aware motion choreography honoring system reduced motion (memoized to avoid churn).
+    val resolveEnter: (String?, String?) -> EnterTransition = remember(reducedMotion) {
+        { from, to -> VaultMotion.resolveEnterTransition(from, to, reducedMotion) }
     }
-    val resolveExit: (String?, String?) -> ExitTransition = { from, to ->
-        VaultMotion.resolveExitTransition(from, to, reducedMotion)
+    val resolveExit: (String?, String?) -> ExitTransition = remember(reducedMotion) {
+        { from, to -> VaultMotion.resolveExitTransition(from, to, reducedMotion) }
     }
-    val resolvePopEnter: (String?, String?) -> EnterTransition = { from, to ->
-        VaultMotion.resolvePopEnterTransition(from, to, reducedMotion)
+    val resolvePopEnter: (String?, String?) -> EnterTransition = remember(reducedMotion) {
+        { from, to -> VaultMotion.resolvePopEnterTransition(from, to, reducedMotion) }
     }
-    val resolvePopExit: (String?, String?) -> ExitTransition = { from, to ->
-        VaultMotion.resolvePopExitTransition(from, to, reducedMotion)
+    val resolvePopExit: (String?, String?) -> ExitTransition = remember(reducedMotion) {
+        { from, to -> VaultMotion.resolvePopExitTransition(from, to, reducedMotion) }
     }
 
     val navigateToDashboardRoot: () -> Unit = {
@@ -721,7 +744,8 @@ fun AppNavigation(
                     } else {
                         context.findHostActivity()?.finish()
                     }
-                }
+                },
+                onClearAuthError = vaultViewModel::clearAuthMessages
             )
         }
 
@@ -873,20 +897,17 @@ fun AppNavigation(
                     onIssueDateSelected = vaultViewModel::onFormIssueDateSelected,
                     onExpiryDateSelected = vaultViewModel::onFormExpiryDateSelected,
                     onNotesChange = vaultViewModel::onFormNotesChange,
-                    onAttachmentPicked = vaultViewModel::onFormAttachmentPicked,
+                    onAttachmentPicked = { draft ->
+                        vaultViewModel.onFormAttachmentPicked(draft, context.contentResolver)
+                    },
                     onAttachmentRemoved = vaultViewModel::onFormAttachmentRemoved,
                     onSaveClick = {
-                        vaultViewModel.saveDocument(
-                            contentResolver = context.contentResolver,
-                            onSaved = {
-                                navController.navigate(AppRoutes.DOCUMENTS) {
-                                    popUpTo(AppRoutes.ADD_DOCUMENT) { inclusive = true }
-                                    launchSingleTop = true
-                                }
-                            }
-                        )
+                        vaultViewModel.saveDocument(contentResolver = context.contentResolver)
                     },
-                    onBackClick = { navController.popBackStack() }
+                    onBackClick = { navController.popBackStack() },
+                    onSystemPickerLaunched = vaultViewModel::beginSystemPickerInteraction,
+                    onSystemPickerReturned = vaultViewModel::endSystemPickerInteraction,
+                    onDiscardDraft = vaultViewModel::discardDocumentDraft
                 )
             }
         }

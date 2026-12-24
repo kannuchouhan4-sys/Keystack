@@ -809,7 +809,7 @@ private fun ChangeSecretSheet(
                 value = newSecret,
                 onValueChange = {
                     newSecret = if (newMethod == ProfileSecurityMethod.PIN) {
-                        it.filter { ch -> ch.isDigit() }.take(6)
+                        it.filter { ch -> ch in '0'..'9' }.take(6)
                     } else it.take(64)
                     errorText = null
                 },
@@ -827,7 +827,7 @@ private fun ChangeSecretSheet(
                 value = confirmSecret,
                 onValueChange = {
                     confirmSecret = if (newMethod == ProfileSecurityMethod.PIN) {
-                        it.filter { ch -> ch.isDigit() }.take(6)
+                        it.filter { ch -> ch in '0'..'9' }.take(6)
                     } else it.take(64)
                     errorText = null
                 },

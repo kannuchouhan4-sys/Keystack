@@ -266,6 +266,108 @@ object VaultCryptoEngine {
         }
     }
 
+    /**
+     * Re-encrypts a chunked AES-256-GCM stream from [sourceDocumentId] AAD to [targetDocumentId]
+     * AAD using fresh 12-byte random nonces per chunk and constant memory, never writing plaintext
+     * to disk and zeroing each chunk buffer immediately after re-encryption.
+     */
+    fun reencryptStream(
+        keyBytes: ByteArray,
+        input: InputStream,
+        output: OutputStream,
+        profileId: String,
+        sourceDocumentId: String,
+        targetDocumentId: String
+    ): Long {
+        validateKeyLength(keyBytes)
+        val keySpec = SecretKeySpec(keyBytes, "AES")
+        val dataIn = DataInputStream(BufferedInputStream(input))
+        val dataOut = DataOutputStream(BufferedOutputStream(output))
+
+        val magic = ByteArray(FILE_MAGIC.size)
+        return try {
+            dataIn.readFully(magic)
+            if (!magic.contentEquals(FILE_MAGIC)) {
+                throw VaultCryptoException("Unrecognized encrypted document header.")
+            }
+            val version = dataIn.readUnsignedByte()
+            if (version != ENCRYPTION_VERSION) {
+                throw VaultCryptoException("Unsupported encrypted file version: $version.")
+            }
+            val chunkSize = dataIn.readInt()
+            if (chunkSize <= 0 || chunkSize > 16 * 1024 * 1024) {
+                throw VaultCryptoException("Invalid encrypted chunk size.")
+            }
+
+            dataOut.write(FILE_MAGIC)
+            dataOut.writeByte(ENCRYPTION_VERSION)
+            dataOut.writeInt(chunkSize)
+
+            var chunkIndex = 0
+            var totalPlaintextBytes = 0L
+            var sawFinal = false
+
+            while (!sawFinal) {
+                val finalFlag = dataIn.readUnsignedByte()
+                if (finalFlag != 0 && finalFlag != 1) {
+                    throw VaultCryptoException("Corrupted frame flag in encrypted document.")
+                }
+                val isFinal = finalFlag == 1
+                val srcNonceLen = dataIn.readUnsignedByte()
+                if (srcNonceLen != NONCE_LENGTH_BYTES) {
+                    throw VaultCryptoException("Invalid chunk nonce length.")
+                }
+                val srcNonce = ByteArray(srcNonceLen)
+                dataIn.readFully(srcNonce)
+                val srcCipherLen = dataIn.readInt()
+                val maxExpectedCipherLen = chunkSize + (GCM_TAG_BITS / 8)
+                if (srcCipherLen <= (GCM_TAG_BITS / 8) || srcCipherLen > maxExpectedCipherLen) {
+                    throw VaultCryptoException("Invalid encrypted chunk length.")
+                }
+                val srcCiphertext = ByteArray(srcCipherLen)
+                dataIn.readFully(srcCiphertext)
+
+                val plaintext = try {
+                    val decCipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+                    decCipher.init(Cipher.DECRYPT_MODE, keySpec, GCMParameterSpec(GCM_TAG_BITS, srcNonce))
+                    decCipher.updateAAD(fileChunkAad(profileId, sourceDocumentId, chunkIndex, isFinal))
+                    decCipher.doFinal(srcCiphertext)
+                } catch (e: AEADBadTagException) {
+                    throw VaultCryptoException("Staged draft authentication failed: file may be corrupted or tampered with.", e)
+                }
+
+                try {
+                    val dstNonce = ByteArray(NONCE_LENGTH_BYTES).also { secureRandom.nextBytes(it) }
+                    val encCipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+                    encCipher.init(Cipher.ENCRYPT_MODE, keySpec, GCMParameterSpec(GCM_TAG_BITS, dstNonce))
+                    encCipher.updateAAD(fileChunkAad(profileId, targetDocumentId, chunkIndex, isFinal))
+                    val dstCiphertext = encCipher.doFinal(plaintext)
+
+                    dataOut.writeByte(if (isFinal) 1 else 0)
+                    dataOut.writeByte(dstNonce.size)
+                    dataOut.write(dstNonce)
+                    dataOut.writeInt(dstCiphertext.size)
+                    dataOut.write(dstCiphertext)
+                    totalPlaintextBytes += plaintext.size
+                } finally {
+                    plaintext.fill(0)
+                }
+
+                chunkIndex++
+                sawFinal = isFinal
+            }
+
+            if (dataIn.read() != -1) {
+                throw VaultCryptoException("Unexpected trailing bytes in encrypted draft.")
+            }
+
+            dataOut.flush()
+            totalPlaintextBytes
+        } catch (e: EOFException) {
+            throw VaultCryptoException("Encrypted draft appears truncated or corrupted.", e)
+        }
+    }
+
     private fun readFullyUpTo(input: InputStream, target: ByteArray): Int {
         var totalRead = 0
         while (totalRead < target.size) {

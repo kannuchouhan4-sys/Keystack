@@ -46,6 +46,13 @@ class AppBackupContainer private constructor(appContext: Context) {
     val stateRepository = BackupStateRepository(database.backupStateDao())
     val scheduler = BackupScheduler(applicationContext, stateRepository)
 
+    val documentDraftStore = com.example.domain.vault.EncryptedDocumentDraftStore(
+        draftsRootDir = File(
+            applicationContext.filesDir,
+            com.example.domain.vault.EncryptedDocumentDraftStore.DRAFTS_DIR
+        )
+    ).also { it.cleanupTempFiles() }
+
     val documentRepository = EncryptedDocumentRepository(
         profileDao = database.profileDao(),
         documentDao = database.documentDao(),

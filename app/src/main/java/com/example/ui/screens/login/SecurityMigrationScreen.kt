@@ -197,7 +197,7 @@ fun SecurityMigrationScreen(
                         VaultPinDotsField(
                             value = secretInput,
                             onValueChange = {
-                                secretInput = it.filter { ch -> ch.isDigit() }.take(6)
+                                secretInput = it.filter { ch -> ch in '0'..'9' }.take(6)
                                 localError = null
                             },
                             isError = errorToShow != null,
@@ -213,7 +213,7 @@ fun SecurityMigrationScreen(
                         VaultPinDotsField(
                             value = confirmInput,
                             onValueChange = {
-                                confirmInput = it.filter { ch -> ch.isDigit() }.take(6)
+                                confirmInput = it.filter { ch -> ch in '0'..'9' }.take(6)
                                 localError = null
                             },
                             isError = errorToShow != null,
