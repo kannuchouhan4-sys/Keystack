@@ -2,6 +2,8 @@ package com.example.viewmodel
 
 import android.content.ContentResolver
 import android.content.Context
+import android.graphics.Bitmap
+import android.net.Uri
 import android.os.SystemClock
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.ViewModel
@@ -82,7 +84,8 @@ data class AuthSessionUiState(
     val lockoutRemainingSeconds: Int = 0,
     val recoveryKeyVerified: Boolean = false,
     val pendingMigrationProfileId: String? = null,
-    val decryptedProfileDetails: RegisteredProfileDetails? = null
+    val decryptedProfileDetails: RegisteredProfileDetails? = null,
+    val activeProfilePhotoBitmap: Bitmap? = null
 )
 
 data class VaultUiState(
@@ -174,10 +177,25 @@ class VaultViewModel(
                 if (active.isNotBlank() && active == unlocked) active else null
             }.collect { unlockedId ->
                 if (unlockedId == null) {
-                    _uiState.update { it.copy(auth = it.auth.copy(decryptedProfileDetails = null)) }
+                    _uiState.update {
+                        it.copy(
+                            auth = it.auth.copy(
+                                decryptedProfileDetails = null,
+                                activeProfilePhotoBitmap = null
+                            )
+                        )
+                    }
                 } else {
                     val details = profileAuthRepository.getDecryptedProfileDetails(unlockedId).getOrNull()
-                    _uiState.update { it.copy(auth = it.auth.copy(decryptedProfileDetails = details)) }
+                    val photo = profileAuthRepository.loadDecryptedProfilePhoto(unlockedId, details?.photoUriString)
+                    _uiState.update {
+                        it.copy(
+                            auth = it.auth.copy(
+                                decryptedProfileDetails = details,
+                                activeProfilePhotoBitmap = photo
+                            )
+                        )
+                    }
                 }
             }
         }
@@ -188,23 +206,37 @@ class VaultViewModel(
     fun registerSecuredProfile(
         details: RegisteredProfileDetails,
         secret: String,
+        initialPhotoUri: Uri? = null,
+        initialPhotoBitmap: Bitmap? = null,
+        contentResolver: ContentResolver? = null,
         onSuccess: (profileId: String) -> Unit,
         onFailure: (String) -> Unit
     ) {
         if (_uiState.value.auth.isLoading) return
         viewModelScope.launch {
             _uiState.update { it.copy(auth = it.auth.copy(isLoading = true, errorMessage = null, infoMessage = null)) }
-            val result = profileAuthRepository.registerProfile(details, secret.toCharArray())
+            val result = profileAuthRepository.registerProfile(
+                details = details,
+                secretChars = secret.toCharArray(),
+                initialPhotoUri = initialPhotoUri,
+                initialPhotoBitmap = initialPhotoBitmap,
+                contentResolver = contentResolver
+            )
             result.fold(
                 onSuccess = { regResult ->
                     repository.selectAlreadyUnlockedProfile(regResult.profileId)
                     _pendingRecoveryKey.value = regResult.formattedRecoveryKey
                     val decrypted = profileAuthRepository.getDecryptedProfileDetails(regResult.profileId).getOrNull()
+                    val photo = profileAuthRepository.loadDecryptedProfilePhoto(
+                        regResult.profileId,
+                        decrypted?.photoUriString
+                    )
                     _uiState.update {
                         it.copy(
                             auth = AuthSessionUiState(
                                 isLoading = false,
-                                decryptedProfileDetails = decrypted
+                                decryptedProfileDetails = decrypted,
+                                activeProfilePhotoBitmap = photo
                             )
                         )
                     }
@@ -224,11 +256,13 @@ class VaultViewModel(
         repository.selectAlreadyUnlockedProfile(profileId)
         viewModelScope.launch {
             val details = profileAuthRepository.getDecryptedProfileDetails(profileId).getOrNull()
+            val photo = profileAuthRepository.loadDecryptedProfilePhoto(profileId, details?.photoUriString)
             _uiState.update {
                 it.copy(
                     auth = AuthSessionUiState(
                         isLoading = false,
-                        decryptedProfileDetails = details
+                        decryptedProfileDetails = details,
+                        activeProfilePhotoBitmap = photo
                     )
                 )
             }
@@ -271,12 +305,14 @@ class VaultViewModel(
                     repository.selectAlreadyUnlockedProfile(profileId)
                     _pendingRecoveryKey.value = regResult.formattedRecoveryKey
                     val decrypted = profileAuthRepository.getDecryptedProfileDetails(profileId).getOrNull()
+                    val photo = profileAuthRepository.loadDecryptedProfilePhoto(profileId, decrypted?.photoUriString)
                     _uiState.update {
                         it.copy(
                             auth = AuthSessionUiState(
                                 isLoading = false,
                                 pendingMigrationProfileId = null,
-                                decryptedProfileDetails = decrypted
+                                decryptedProfileDetails = decrypted,
+                                activeProfilePhotoBitmap = photo
                             )
                         )
                     }
@@ -347,11 +383,13 @@ class VaultViewModel(
                 is LocalUnlockResult.Unlocked -> {
                     lockoutCountdownJob?.cancel()
                     val details = profileAuthRepository.getDecryptedProfileDetails(profileId).getOrNull()
+                    val photo = profileAuthRepository.loadDecryptedProfilePhoto(profileId, details?.photoUriString)
                     _uiState.update {
                         it.copy(
                             auth = AuthSessionUiState(
                                 isLoading = false,
-                                decryptedProfileDetails = details
+                                decryptedProfileDetails = details,
+                                activeProfilePhotoBitmap = photo
                             )
                         )
                     }
@@ -415,11 +453,16 @@ class VaultViewModel(
                             onSuccess = {
                                 lockoutCountdownJob?.cancel()
                                 val details = profileAuthRepository.getDecryptedProfileDetails(profileId).getOrNull()
+                                val photo = profileAuthRepository.loadDecryptedProfilePhoto(
+                                    profileId,
+                                    details?.photoUriString
+                                )
                                 _uiState.update {
                                     it.copy(
                                         auth = AuthSessionUiState(
                                             isLoading = false,
-                                            decryptedProfileDetails = details
+                                            decryptedProfileDetails = details,
+                                            activeProfilePhotoBitmap = photo
                                         )
                                     )
                                 }
@@ -629,11 +672,13 @@ class VaultViewModel(
                     lockoutCountdownJob?.cancel()
                     clearRecoveryResetState()
                     val details = profileAuthRepository.getDecryptedProfileDetails(profileId).getOrNull()
+                    val photo = profileAuthRepository.loadDecryptedProfilePhoto(profileId, details?.photoUriString)
                     _uiState.update {
                         it.copy(
                             auth = AuthSessionUiState(
                                 isLoading = false,
-                                decryptedProfileDetails = details
+                                decryptedProfileDetails = details,
+                                activeProfilePhotoBitmap = photo
                             )
                         )
                     }
@@ -715,7 +760,7 @@ class VaultViewModel(
         lastBackgroundedAtElapsedMillis = null
         repository.clearRecentActivity()
         repository.cleanupViewerCache()
-        keyManager.lockAll()
+        profileAuthRepository.lockAll()
         clearPendingRecoveryKey()
         clearRecoveryResetState()
         _uiState.update {
@@ -1214,6 +1259,72 @@ class VaultViewModel(
         }
     }
 
+    fun updateActiveProfilePhoto(
+        contentResolver: ContentResolver? = null,
+        photoUri: Uri? = null,
+        photoBitmap: Bitmap? = null,
+        onResult: (Boolean, String) -> Unit
+    ) {
+        val profileId = unlockedProfileId.value
+        if (profileId == null) {
+            onResult(false, "Unlock your profile before updating your photo.")
+            return
+        }
+        viewModelScope.launch {
+            profileAuthRepository.updateProfilePhoto(
+                profileId = profileId,
+                contentResolver = contentResolver,
+                photoUri = photoUri,
+                photoBitmap = photoBitmap
+            ).fold(
+                onSuccess = { updated ->
+                    val bitmap = profileAuthRepository.loadDecryptedProfilePhoto(
+                        profileId,
+                        updated.photoUriString
+                    )
+                    _uiState.update {
+                        it.copy(
+                            auth = it.auth.copy(
+                                decryptedProfileDetails = updated,
+                                activeProfilePhotoBitmap = bitmap
+                            )
+                        )
+                    }
+                    onResult(true, "Profile photo updated and encrypted.")
+                },
+                onFailure = { err ->
+                    onResult(false, err.message ?: "Could not save profile photo.")
+                }
+            )
+        }
+    }
+
+    fun removeActiveProfilePhoto(onResult: (Boolean, String) -> Unit) {
+        val profileId = unlockedProfileId.value
+        if (profileId == null) {
+            onResult(false, "Unlock your profile before removing your photo.")
+            return
+        }
+        viewModelScope.launch {
+            profileAuthRepository.removeProfilePhoto(profileId).fold(
+                onSuccess = { updated ->
+                    _uiState.update {
+                        it.copy(
+                            auth = it.auth.copy(
+                                decryptedProfileDetails = updated,
+                                activeProfilePhotoBitmap = null
+                            )
+                        )
+                    }
+                    onResult(true, "Profile photo removed.")
+                },
+                onFailure = { err ->
+                    onResult(false, err.message ?: "Could not remove profile photo.")
+                }
+            )
+        }
+    }
+
     fun deleteProfileWithReauth(
         profileId: String,
         confirmationInput: String,
@@ -1242,6 +1353,7 @@ class VaultViewModel(
                 is LocalUnlockResult.Unlocked -> {
                     val result = repository.deleteProfileWithReport(profileId)
                     if (result is ProfileDeletionResult.Success) {
+                        profileAuthRepository.deleteProfilePhoto(profileId)
                         repository.cleanupViewerCache()
                         if (unlockedProfileId.value == profileId || activeProfileId.value == profileId) {
                             lockNow()
@@ -1281,6 +1393,7 @@ class VaultViewModel(
         viewModelScope.launch {
             repository.deleteProfile(profileId).fold(
                 onSuccess = {
+                    profileAuthRepository.deleteProfilePhoto(profileId)
                     repository.cleanupViewerCache()
                     if (unlockedProfileId.value == profileId || activeProfileId.value == profileId) {
                         lockNow()

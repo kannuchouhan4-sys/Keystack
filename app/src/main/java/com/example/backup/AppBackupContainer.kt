@@ -28,10 +28,18 @@ class AppBackupContainer private constructor(appContext: Context) {
     val pinHardwareKeyCipher = AndroidKeystorePinKeyCipher(applicationContext)
     val keyManager = ProfileKeyManager(database.profileDao(), masterKeyCipher)
 
+    val profilePhotoStore = com.example.domain.auth.ProfilePhotoStore(
+        photosRootDir = File(
+            applicationContext.filesDir,
+            com.example.domain.auth.ProfilePhotoStore.PROFILE_PHOTOS_DIR
+        )
+    )
+
     val authRepository = ProfileAuthRepository(
         profileDao = database.profileDao(),
         keyManager = keyManager,
-        pinHardwareKeyCipher = pinHardwareKeyCipher
+        pinHardwareKeyCipher = pinHardwareKeyCipher,
+        profilePhotoStore = profilePhotoStore
     )
 
     val preferencesStore: BackupPreferencesStore = DataStoreBackupPreferencesStore(applicationContext)

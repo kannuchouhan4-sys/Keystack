@@ -1,5 +1,8 @@
 package com.example.domain.auth
 
+import android.content.ContentResolver
+import android.graphics.Bitmap
+import android.net.Uri
 import android.util.Base64
 import com.example.data.local.ProfileDao
 import com.example.data.local.ProfileEntity
@@ -110,7 +113,8 @@ class ProfileAuthRepository(
     private val profileDao: ProfileDao,
     private val keyManager: ProfileKeyManager,
     private val kdfIterations: Int = ProfileKeyEnvelopes.DEFAULT_PBKDF2_ITERATIONS,
-    private val pinHardwareKeyCipher: PinHardwareKeyCipher? = null
+    private val pinHardwareKeyCipher: PinHardwareKeyCipher? = null,
+    private val profilePhotoStore: ProfilePhotoStore? = null
 ) {
 
     fun observeProfiles(): Flow<List<ProfileSecuritySummary>> =
@@ -132,14 +136,28 @@ class ProfileAuthRepository(
      */
     suspend fun registerProfile(
         details: RegisteredProfileDetails,
-        secretChars: CharArray
+        secretChars: CharArray,
+        initialPhotoUri: Uri? = null,
+        initialPhotoBitmap: Bitmap? = null,
+        contentResolver: ContentResolver? = null
     ): Result<ProfileRegistrationResult> = withContext(Dispatchers.IO) {
         val profileId = "profile_${UUID.randomUUID().toString().replace("-", "").take(16)}"
         val dek = VaultCryptoEngine.generateDataKey()
         val recoveryKey = ProfileKeyEnvelopes.generateRecoveryKey()
         try {
             val now = System.currentTimeMillis()
-            val normalizedDetails = details.copy(createdAtMillis = now)
+            val persistedPhotoMarker = persistInitialPhotoOrNull(
+                profileId = profileId,
+                dek = dek,
+                photoUri = initialPhotoUri,
+                photoBitmap = initialPhotoBitmap,
+                contentResolver = contentResolver,
+                fallbackMarker = details.photoUriString?.takeIf(ProfilePhotoStore::isManagedPhotoMarker)
+            )
+            val normalizedDetails = details.copy(
+                photoUriString = persistedPhotoMarker ?: details.photoUriString?.takeIf(ProfilePhotoStore::isManagedPhotoMarker),
+                createdAtMillis = now
+            )
 
             val pinEnvelope = wrapPinEnvelopeWithOptionalHardware(
                 profileId = profileId,
@@ -195,9 +213,11 @@ class ProfileAuthRepository(
             Result.success(ProfileRegistrationResult(profileId = profileId, formattedRecoveryKey = recoveryKey))
         } catch (ce: CancellationException) {
             runCatching { pinHardwareKeyCipher?.deleteKey(profileId) }
+            runCatching { profilePhotoStore?.deletePhoto(profileId) }
             throw ce
         } catch (e: Exception) {
             runCatching { pinHardwareKeyCipher?.deleteKey(profileId) }
+            runCatching { profilePhotoStore?.deletePhoto(profileId) }
             Result.failure(e)
         } finally {
             dek.fill(0)
@@ -690,6 +710,105 @@ class ProfileAuthRepository(
     }
 
     /**
+     * Encrypts and stores a replacement avatar photo inside the profile's private encrypted store
+     * and atomically updates the encrypted profile metadata marker.
+     */
+    suspend fun updateProfilePhoto(
+        profileId: String,
+        contentResolver: ContentResolver? = null,
+        photoUri: Uri? = null,
+        photoBitmap: Bitmap? = null
+    ): Result<RegisteredProfileDetails> = withContext(Dispatchers.IO) {
+        try {
+            val store = profilePhotoStore
+                ?: return@withContext Result.failure(IllegalStateException("Profile photo storage is unavailable."))
+            val entity = profileDao.getProfileById(profileId)
+                ?: return@withContext Result.failure(IllegalArgumentException("Profile not found."))
+            if (photoUri == null && photoBitmap == null) {
+                return@withContext Result.failure(IllegalArgumentException("No photo selected."))
+            }
+
+            val updatedDetailsAndCipher = keyManager.withProfileKey(profileId) { dek ->
+                val marker = when {
+                    photoBitmap != null -> store.savePhotoFromBitmap(profileId, dek, photoBitmap).getOrThrow()
+                    photoUri != null && contentResolver != null ->
+                        store.savePhotoFromUri(contentResolver, profileId, dek, photoUri).getOrThrow()
+                    else -> throw IllegalArgumentException("Could not read selected photo.")
+                }
+                val current = decryptProfileDetailsOrNull(profileId, entity.encryptedProfileInfoBase64, dek)
+                    ?: throw VaultCryptoException("Could not decrypt profile metadata.")
+                val updated = current.copy(photoUriString = marker)
+                val encrypted = encryptProfileDetails(profileId, updated, dek)
+                updated to encrypted
+            }
+            profileDao.updateEncryptedProfileInfo(profileId, updatedDetailsAndCipher.second)
+            Result.success(updatedDetailsAndCipher.first)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun removeProfilePhoto(profileId: String): Result<RegisteredProfileDetails> =
+        withContext(Dispatchers.IO) {
+            try {
+                val entity = profileDao.getProfileById(profileId)
+                    ?: return@withContext Result.failure(IllegalArgumentException("Profile not found."))
+                val updatedDetailsAndCipher = keyManager.withProfileKey(profileId) { dek ->
+                    val current = decryptProfileDetailsOrNull(profileId, entity.encryptedProfileInfoBase64, dek)
+                        ?: throw VaultCryptoException("Could not decrypt profile metadata.")
+                    val updated = current.copy(photoUriString = null)
+                    val encrypted = encryptProfileDetails(profileId, updated, dek)
+                    updated to encrypted
+                }
+                profileDao.updateEncryptedProfileInfo(profileId, updatedDetailsAndCipher.second)
+                profilePhotoStore?.deletePhoto(profileId)
+                Result.success(updatedDetailsAndCipher.first)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
+    suspend fun loadDecryptedProfilePhoto(profileId: String, photoMarker: String?): Bitmap? =
+        withContext(Dispatchers.IO) {
+            val store = profilePhotoStore ?: return@withContext null
+            if (!ProfilePhotoStore.isManagedPhotoMarker(photoMarker)) return@withContext null
+            runCatching {
+                keyManager.withProfileKey(profileId) { dek ->
+                    store.loadDecryptedPhoto(profileId, dek, photoMarker)
+                }
+            }.getOrNull()
+        }
+
+    fun deleteProfilePhoto(profileId: String) {
+        profilePhotoStore?.deletePhoto(profileId)
+    }
+
+    private suspend fun persistInitialPhotoOrNull(
+        profileId: String,
+        dek: ByteArray,
+        photoUri: Uri?,
+        photoBitmap: Bitmap?,
+        contentResolver: ContentResolver?,
+        fallbackMarker: String?
+    ): String? {
+        val store = profilePhotoStore ?: return fallbackMarker
+        return try {
+            when {
+                photoBitmap != null -> store.savePhotoFromBitmap(profileId, dek, photoBitmap).getOrNull()
+                photoUri != null && contentResolver != null ->
+                    store.savePhotoFromUri(contentResolver, profileId, dek, photoUri).getOrNull()
+                else -> fallbackMarker
+            }
+        } catch (_: Exception) {
+            fallbackMarker
+        }
+    }
+
+    /**
      * Re-authenticates the profile's PIN/password specifically for destructive actions such as
      * profile deletion, enforcing existing rate limits without retaining the unwrapped DEK in memory.
      */
@@ -758,6 +877,7 @@ class ProfileAuthRepository(
     }
 
     fun lockAll() {
+        profilePhotoStore?.clearMemoryCache()
         keyManager.lockAll()
     }
 

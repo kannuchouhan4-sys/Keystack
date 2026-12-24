@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
 import android.content.IntentFilter
+import androidx.core.net.toUri
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.runtime.Composable
@@ -13,6 +14,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
@@ -22,6 +24,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavHostController
 import androidx.navigation.NavType
@@ -30,8 +33,10 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.example.auth.AuthOtpMode
+import com.example.domain.auth.ProfilePhotoStore
 import com.example.domain.auth.RegisteredProfileDetails
 import com.example.domain.vault.CredentialCategory
+import com.example.viewmodel.AuthNavEvent
 import com.example.ui.components.VaultThemeSelector
 import com.example.ui.screens.SplashScreen
 import com.example.ui.screens.WelcomeScreen
@@ -168,13 +173,18 @@ fun AppNavigation(
     // Never fall back to registration form state (regState) on locked or post-login screens.
     val displayProfileState: RegistrationUiState = if (effectiveUnlocked) {
         vaultState.auth.decryptedProfileDetails?.let { d ->
+            val externalUri = d.photoUriString
+                ?.takeUnless(ProfilePhotoStore::isManagedPhotoMarker)
+                ?.let { runCatching { it.toUri() }.getOrNull() }
             RegistrationUiState(
                 firstName = d.firstName,
                 lastName = d.lastName,
                 email = d.email,
                 mobileNumber = d.mobileNumber,
                 dateOfBirthMillis = d.dateOfBirthMillis,
-                gender = d.gender
+                gender = d.gender,
+                photoUri = externalUri,
+                cameraPreviewBitmap = vaultState.auth.activeProfilePhotoBitmap
             )
         } ?: RegistrationUiState()
     } else {
@@ -243,8 +253,48 @@ fun AppNavigation(
         }
     }
 
-    val latestProfiles by androidx.compose.runtime.rememberUpdatedState(profileSummaries)
-    val latestActiveProfile by androidx.compose.runtime.rememberUpdatedState(activeProfileSummary)
+    val latestProfiles by rememberUpdatedState(profileSummaries)
+    val latestActiveProfile by rememberUpdatedState(activeProfileSummary)
+
+    // Single-consumption auth navigation events scoped to STARTED lifecycle so stale async
+    // OTP completions or recompositions can never replay or jump the user back to OTP.
+    LaunchedEffect(authViewModel, lifecycleOwner) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            authViewModel.navEvents.collect { event ->
+                val currentRoute = navController.currentDestination?.route
+                when (event) {
+                    is AuthNavEvent.NavigateToOtpVerification -> {
+                        if (currentRoute == AppRoutes.REGISTER_EMAIL || currentRoute == AppRoutes.LOGIN_EMAIL) {
+                            navController.navigate(AppRoutes.OTP_VERIFICATION) { launchSingleTop = true }
+                        }
+                    }
+                    is AuthNavEvent.NavigateToEmailChangeOtp -> {
+                        if (currentRoute == AppRoutes.EMAIL_CHANGE) {
+                            navController.navigate(AppRoutes.EMAIL_CHANGE_OTP) { launchSingleTop = true }
+                        }
+                    }
+                    is AuthNavEvent.OtpVerified -> {
+                        if (currentRoute == AppRoutes.OTP_VERIFICATION) {
+                            // CRITICAL: Account auth NEVER unlocks local vaults automatically.
+                            val profilesNow = latestProfiles
+                            if (event.mode == AuthOtpMode.REGISTER && profilesNow.isEmpty()) {
+                                registrationViewModel.resetFlow()
+                                registrationViewModel.onEmailChange(event.user.email)
+                                navigateReplacingAuthEntry(navController, AppRoutes.CREATE_PROFILE)
+                            } else {
+                                navigateReplacingAuthEntry(navController, AppRoutes.PROFILE_SELECTION)
+                            }
+                        }
+                    }
+                    is AuthNavEvent.EmailChangeVerified -> {
+                        if (currentRoute == AppRoutes.EMAIL_CHANGE_OTP) {
+                            navController.popBackStack(AppRoutes.ACCOUNT_SETTINGS, inclusive = false)
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     NavHost(
         navController = navController,
@@ -373,6 +423,9 @@ fun AppNavigation(
                         vaultViewModel.registerSecuredProfile(
                             details = details,
                             secret = regSecret,
+                            initialPhotoUri = regState.photoUri,
+                            initialPhotoBitmap = regState.cameraPreviewBitmap,
+                            contentResolver = context.contentResolver,
                             onSuccess = {
                                 registrationViewModel.clearSecrets()
                                 navController.navigate(AppRoutes.RECOVERY_KEY_SETUP) {
@@ -411,11 +464,16 @@ fun AppNavigation(
         ) {
             val recoveryKey = pendingRecoveryKey
             if (recoveryKey.isNullOrBlank()) {
-                LaunchedEffect(Unit) {
-                    if (effectiveUnlocked) {
-                        navController.navigate(AppRoutes.REGISTRATION_SUCCESS) { launchSingleTop = true }
-                    } else {
-                        navigateToUnlockRoot()
+                LaunchedEffect(recoveryKey, effectiveUnlocked) {
+                    if (navController.currentDestination?.route == AppRoutes.RECOVERY_KEY_SETUP) {
+                        if (effectiveUnlocked) {
+                            navController.navigate(AppRoutes.REGISTRATION_SUCCESS) {
+                                popUpTo(AppRoutes.RECOVERY_KEY_SETUP) { inclusive = true }
+                                launchSingleTop = true
+                            }
+                        } else {
+                            navigateToUnlockRoot()
+                        }
                     }
                 }
             } else {
@@ -506,11 +564,7 @@ fun AppNavigation(
                 onEmailChange = authViewModel::onEmailChange,
                 onTermsAcceptedChange = authViewModel::onTermsAcceptedChange,
                 onSendCodeClick = {
-                    authViewModel.requestOtpCode(
-                        onDispatched = {
-                            navController.navigate(AppRoutes.OTP_VERIFICATION) { launchSingleTop = true }
-                        }
-                    )
+                    authViewModel.requestOtpCode()
                 },
                 onContinueToOtpClick = {
                     authViewModel.prepareManualOtpEntry()
@@ -540,11 +594,7 @@ fun AppNavigation(
                 onEmailChange = authViewModel::onEmailChange,
                 onTermsAcceptedChange = authViewModel::onTermsAcceptedChange,
                 onSendCodeClick = {
-                    authViewModel.requestOtpCode(
-                        onDispatched = {
-                            navController.navigate(AppRoutes.OTP_VERIFICATION) { launchSingleTop = true }
-                        }
-                    )
+                    authViewModel.requestOtpCode()
                 },
                 onContinueToOtpClick = {
                     authViewModel.prepareManualOtpEntry()
@@ -571,24 +621,7 @@ fun AppNavigation(
                 uiState = authState,
                 onOtpChange = authViewModel::onOtpChange,
                 onVerifyClick = {
-                    authViewModel.verifyOtpCode(
-                        onVerified = { verifiedUser, mode ->
-                            // CRITICAL: Account auth NEVER unlocks local vaults automatically.
-                            if (mode == AuthOtpMode.REGISTER && profileSummaries.isEmpty()) {
-                                registrationViewModel.resetFlow()
-                                registrationViewModel.onEmailChange(verifiedUser.email)
-                                navController.navigate(AppRoutes.CREATE_PROFILE) {
-                                    popUpTo(AppRoutes.REGISTER_EMAIL) { inclusive = true }
-                                    launchSingleTop = true
-                                }
-                            } else {
-                                navController.navigate(AppRoutes.PROFILE_SELECTION) {
-                                    popUpTo(AppRoutes.WELCOME) { inclusive = false }
-                                    launchSingleTop = true
-                                }
-                            }
-                        }
-                    )
+                    authViewModel.verifyOtpCode()
                 },
                 onResendClick = authViewModel::resendOtpCode,
                 onChangeEmailClick = {
@@ -1076,6 +1109,22 @@ fun AppNavigation(
                         // Account sign-out clears Supabase session tokens ONLY — never locks or deletes local vaults.
                         authViewModel.signOut()
                     },
+                    onUpdatePhotoFromUri = { uri, callback ->
+                        vaultViewModel.updateActiveProfilePhoto(
+                            contentResolver = context.contentResolver,
+                            photoUri = uri,
+                            onResult = callback
+                        )
+                    },
+                    onUpdatePhotoFromBitmap = { bitmap, callback ->
+                        vaultViewModel.updateActiveProfilePhoto(
+                            photoBitmap = bitmap,
+                            onResult = callback
+                        )
+                    },
+                    onRemovePhoto = { callback ->
+                        vaultViewModel.removeActiveProfilePhoto(onResult = callback)
+                    },
                     onOpenThemeSelector = { showThemeSelector = true },
                     onAddDocumentClick = {
                         navController.navigate(AppRoutes.ADD_DOCUMENT) { launchSingleTop = true }
@@ -1175,11 +1224,7 @@ fun AppNavigation(
                 uiState = authState,
                 onNewEmailChange = authViewModel::onPendingEmailChangeInput,
                 onSendCodeClick = {
-                    authViewModel.requestEmailChange(
-                        onDispatched = {
-                            navController.navigate(AppRoutes.EMAIL_CHANGE_OTP) { launchSingleTop = true }
-                        }
-                    )
+                    authViewModel.requestEmailChange()
                 },
                 onContinueToOtpClick = {
                     authViewModel.prepareManualEmailChangeOtpEntry()
@@ -1199,11 +1244,7 @@ fun AppNavigation(
                 uiState = authState,
                 onOtpChange = authViewModel::onEmailChangeOtpChange,
                 onVerifyClick = {
-                    authViewModel.verifyEmailChangeOtp(
-                        onVerified = {
-                            navController.popBackStack(AppRoutes.ACCOUNT_SETTINGS, inclusive = false)
-                        }
-                    )
+                    authViewModel.verifyEmailChangeOtp()
                 },
                 onResendClick = authViewModel::resendEmailChangeOtp,
                 onCancelClick = {
@@ -1320,14 +1361,37 @@ private fun RequireUnlockedVault(
     content: @Composable () -> Unit
 ) {
     if (!isUnlocked) {
-        LaunchedEffect(Unit) {
-            navController.navigate(AppRoutes.PROFILE_UNLOCK) {
-                popUpTo(0) { inclusive = true }
-                launchSingleTop = true
+        LaunchedEffect(isUnlocked) {
+            if (navController.currentDestination?.route != AppRoutes.PROFILE_UNLOCK) {
+                navController.navigate(AppRoutes.PROFILE_UNLOCK) {
+                    popUpTo(0) { inclusive = true }
+                    launchSingleTop = true
+                }
             }
         }
     } else {
         content()
+    }
+}
+
+/**
+ * Navigates from [AppRoutes.OTP_VERIFICATION] to [destination] while strictly removing every
+ * email/OTP entry screen on the back stack so pressing Back or recreating never returns to OTP.
+ * Preserves non-auth roots (e.g., [AppRoutes.WELCOME] or [AppRoutes.ACCOUNT_SETTINGS]).
+ */
+internal fun navigateReplacingAuthEntry(
+    navController: NavHostController,
+    destination: String
+) {
+    val authEntryRoot = listOf(AppRoutes.REGISTER_EMAIL, AppRoutes.LOGIN_EMAIL, AppRoutes.OTP_VERIFICATION)
+        .firstOrNull { route -> runCatching { navController.getBackStackEntry(route) }.isSuccess }
+    navController.navigate(destination) {
+        if (authEntryRoot != null) {
+            popUpTo(authEntryRoot) { inclusive = true }
+        } else {
+            popUpTo(AppRoutes.OTP_VERIFICATION) { inclusive = true }
+        }
+        launchSingleTop = true
     }
 }
 

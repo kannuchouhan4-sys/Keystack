@@ -1,7 +1,6 @@
 package com.example.ui.components
 
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
@@ -9,7 +8,6 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.EaseOutBack
 import androidx.compose.animation.core.EaseOutCubic
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -33,6 +31,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -66,12 +65,15 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.Dp
@@ -120,7 +122,8 @@ fun VaultStepProgress(
 
 /**
  * Refined 6-dot numeric PIN indicator bound to an accessible hidden numeric text field.
- * Never logs or exposes the raw PIN characters visually.
+ * Uses responsive slot sizing so all 6 boxes remain completely visible on narrow phones
+ * (320dp–412dp+) and tablets alike. Never logs or exposes raw PIN characters visually.
  */
 @Composable
 fun VaultPinDotsField(
@@ -135,6 +138,8 @@ fun VaultPinDotsField(
 ) {
     val focusRequester = remember { FocusRequester() }
     val reducedMotion = VaultTheme.isReducedMotion
+    val enteredCount = value.length.coerceIn(0, length)
+    val stateSummary = "$enteredCount of $length digits entered"
 
     LaunchedEffect(autoFocus) {
         if (autoFocus) {
@@ -152,29 +157,39 @@ fun VaultPinDotsField(
             .fillMaxWidth()
             .vaultErrorShake(if (isError) "pin_err_${value.length}" else null)
             .focusRequester(focusRequester)
+            .semantics {
+                contentDescription = "$length-digit PIN input"
+                stateDescription = stateSummary
+            }
             .let { base -> if (inputTestTag != null) base.testTag(inputTestTag) else base },
         decorationBox = { _ ->
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 360.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 repeat(length) { index ->
                     val filled = index < value.length
-                    val targetScale = if (filled && !reducedMotion) 1.08f else 1f
-                    val scale by animateFloatAsState(
+                    val isNextActive = !isSuccess && !isError && index == value.length
+                    val targetScale = if (filled && !reducedMotion) 1.03f else 1f
+                    val boxScale by animateFloatAsState(
                         targetValue = targetScale,
-                        animationSpec = spring(dampingRatio = 0.55f, stiffness = 420f),
+                        animationSpec = tween(
+                            durationMillis = if (reducedMotion) 0 else VaultMotion.Micro,
+                            easing = VaultMotion.EmphasizedDecel
+                        ),
                         label = "pin_dot_scale_$index"
                     )
                     val borderColor by animateColorAsState(
                         targetValue = when {
                             isSuccess -> VaultTheme.colors.success
                             isError -> VaultTheme.colors.error
-                            filled -> MaterialTheme.colorScheme.primary
+                            filled || isNextActive -> MaterialTheme.colorScheme.primary
                             else -> VaultTheme.colors.border
                         },
-                        animationSpec = tween(if (reducedMotion) 0 else 180),
+                        animationSpec = tween(if (reducedMotion) 0 else VaultMotion.Micro),
                         label = "pin_dot_border_$index"
                     )
                     val fillColor by animateColorAsState(
@@ -184,28 +199,43 @@ fun VaultPinDotsField(
                             filled -> VaultTheme.colors.accentSoftContainer
                             else -> if (VaultTheme.colors.isDark) VaultTheme.colors.glassFill else MaterialTheme.colorScheme.surface
                         },
-                        animationSpec = tween(if (reducedMotion) 0 else 180),
+                        animationSpec = tween(if (reducedMotion) 0 else VaultMotion.Micro),
                         label = "pin_dot_fill_$index"
                     )
 
                     Surface(
-                        shape = RoundedCornerShape(16.dp),
+                        shape = RoundedCornerShape(14.dp),
                         color = fillColor,
-                        border = BorderStroke(if (filled) 1.5.dp else 1.dp, borderColor),
+                        border = BorderStroke(
+                            width = if (filled || isNextActive) 1.5.dp else 1.dp,
+                            color = borderColor
+                        ),
                         modifier = Modifier
-                            .size(width = 46.dp, height = 56.dp)
-                            .scale(scale)
+                            .weight(1f)
+                            .widthIn(max = 52.dp)
+                            .height(56.dp)
+                            .graphicsLayer {
+                                scaleX = boxScale
+                                scaleY = boxScale
+                            }
+                            .testTag("pin_box_$index")
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             val dotScale by animateFloatAsState(
                                 targetValue = if (filled) 1f else 0f,
-                                animationSpec = spring(dampingRatio = 0.5f, stiffness = 500f),
+                                animationSpec = tween(
+                                    durationMillis = if (reducedMotion) 0 else VaultMotion.Micro,
+                                    easing = VaultMotion.EmphasizedDecel
+                                ),
                                 label = "pin_inner_$index"
                             )
                             Box(
                                 modifier = Modifier
                                     .size(12.dp)
-                                    .scale(dotScale)
+                                    .graphicsLayer {
+                                        scaleX = dotScale
+                                        scaleY = dotScale
+                                    }
                                     .clip(CircleShape)
                                     .background(
                                         when {
@@ -367,17 +397,19 @@ fun VaultProfileAvatar(
 ) {
     val context = LocalContext.current
     val loadedBitmap by produceState<Bitmap?>(initialValue = null, photoUri) {
-        value = if (photoUri == null) null else withContext(Dispatchers.IO) {
-            try {
-                context.contentResolver.openInputStream(photoUri)?.use { stream ->
-                    BitmapFactory.decodeStream(stream)
-                }
-            } catch (_: Exception) {
-                null
+        value = if (photoUri == null || com.example.domain.auth.ProfilePhotoStore.isManagedPhotoMarker(photoUri.toString())) {
+            null
+        } else {
+            withContext(Dispatchers.IO) {
+                com.example.domain.auth.ProfilePhotoStore.decodeDownsampledUri(
+                    contentResolver = context.contentResolver,
+                    uri = photoUri,
+                    maxDim = com.example.domain.auth.ProfilePhotoStore.DEFAULT_MAX_DIMENSION_PX
+                )
             }
         }
     }
-    val displayBitmap = cameraBitmap ?: loadedBitmap
+    val displayBitmap = cameraBitmap?.takeUnless { it.isRecycled } ?: loadedBitmap?.takeUnless { it.isRecycled }
     val shape = RoundedCornerShape((size.value * 0.3f).dp)
     val accent = MaterialTheme.colorScheme.primary
 

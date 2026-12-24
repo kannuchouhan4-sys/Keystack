@@ -106,15 +106,19 @@ fun DashboardScreen(
         }
     }
 
-    val greeting = if (profileState.firstName.isNotBlank()) {
-        "Hello, ${profileState.firstName.trim()}"
-    } else {
-        "Hello there"
+    val greeting = remember(profileState.firstName) {
+        if (profileState.firstName.isNotBlank()) {
+            "Hello, ${profileState.firstName.trim()}"
+        } else {
+            "Hello there"
+        }
     }
-    val initials = listOf(profileState.firstName.trim(), profileState.lastName.trim())
-        .filter { it.isNotEmpty() }
-        .joinToString("") { it.first().uppercase() }
-        .ifEmpty { null }
+    val initials = remember(profileState.firstName, profileState.lastName) {
+        listOf(profileState.firstName.trim(), profileState.lastName.trim())
+            .filter { it.isNotEmpty() }
+            .joinToString("") { it.first().uppercase() }
+            .ifEmpty { null }
+    }
 
     VaultBackground {
         Box(modifier = Modifier.fillMaxSize()) {

@@ -159,7 +159,7 @@ fun ProfileUnlockScreen(
                         .widthIn(max = 460.dp)
                         .padding(vertical = VaultSpacing.Lg)
                         .animateContentSize(),
-                    contentPadding = PaddingValues(VaultSpacing.Xl)
+                    contentPadding = PaddingValues(VaultSpacing.Lg)
                 ) {
                     Column(
                         modifier = Modifier.fillMaxWidth(),

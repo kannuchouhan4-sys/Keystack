@@ -5,7 +5,6 @@ import android.database.ContentObserver
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.ColorScheme
@@ -109,38 +108,64 @@ object VaultTheme {
         get() = LocalReducedMotion.current
 }
 
-@Composable
-private fun animateVaultColorScheme(target: ColorScheme, reducedMotion: Boolean): ColorScheme {
-    val spec = tween<Color>(
-        durationMillis = if (reducedMotion) 0 else VaultMotion.ThemeSwitch,
-        easing = VaultMotion.EmphasizedDecel
+private fun lerpColorScheme(from: ColorScheme, to: ColorScheme, fraction: Float): ColorScheme {
+    val t = fraction.coerceIn(0f, 1f)
+    if (t <= 0f) return from
+    if (t >= 1f) return to
+    return to.copy(
+        primary = androidx.compose.ui.graphics.lerp(from.primary, to.primary, t),
+        onPrimary = androidx.compose.ui.graphics.lerp(from.onPrimary, to.onPrimary, t),
+        primaryContainer = androidx.compose.ui.graphics.lerp(from.primaryContainer, to.primaryContainer, t),
+        onPrimaryContainer = androidx.compose.ui.graphics.lerp(from.onPrimaryContainer, to.onPrimaryContainer, t),
+        secondary = androidx.compose.ui.graphics.lerp(from.secondary, to.secondary, t),
+        onSecondary = androidx.compose.ui.graphics.lerp(from.onSecondary, to.onSecondary, t),
+        secondaryContainer = androidx.compose.ui.graphics.lerp(from.secondaryContainer, to.secondaryContainer, t),
+        onSecondaryContainer = androidx.compose.ui.graphics.lerp(from.onSecondaryContainer, to.onSecondaryContainer, t),
+        background = androidx.compose.ui.graphics.lerp(from.background, to.background, t),
+        onBackground = androidx.compose.ui.graphics.lerp(from.onBackground, to.onBackground, t),
+        surface = androidx.compose.ui.graphics.lerp(from.surface, to.surface, t),
+        onSurface = androidx.compose.ui.graphics.lerp(from.onSurface, to.onSurface, t),
+        surfaceVariant = androidx.compose.ui.graphics.lerp(from.surfaceVariant, to.surfaceVariant, t),
+        onSurfaceVariant = androidx.compose.ui.graphics.lerp(from.onSurfaceVariant, to.onSurfaceVariant, t),
+        surfaceContainerLowest = androidx.compose.ui.graphics.lerp(from.surfaceContainerLowest, to.surfaceContainerLowest, t),
+        surfaceContainerLow = androidx.compose.ui.graphics.lerp(from.surfaceContainerLow, to.surfaceContainerLow, t),
+        surfaceContainer = androidx.compose.ui.graphics.lerp(from.surfaceContainer, to.surfaceContainer, t),
+        surfaceContainerHigh = androidx.compose.ui.graphics.lerp(from.surfaceContainerHigh, to.surfaceContainerHigh, t),
+        surfaceContainerHighest = androidx.compose.ui.graphics.lerp(from.surfaceContainerHighest, to.surfaceContainerHighest, t),
+        outline = androidx.compose.ui.graphics.lerp(from.outline, to.outline, t),
+        outlineVariant = androidx.compose.ui.graphics.lerp(from.outlineVariant, to.outlineVariant, t),
+        error = androidx.compose.ui.graphics.lerp(from.error, to.error, t),
+        onError = androidx.compose.ui.graphics.lerp(from.onError, to.onError, t),
+        errorContainer = androidx.compose.ui.graphics.lerp(from.errorContainer, to.errorContainer, t),
+        onErrorContainer = androidx.compose.ui.graphics.lerp(from.onErrorContainer, to.onErrorContainer, t)
     )
-    return target.copy(
-        primary = animateColorAsState(target.primary, spec, label = "primary").value,
-        onPrimary = animateColorAsState(target.onPrimary, spec, label = "onPrimary").value,
-        primaryContainer = animateColorAsState(target.primaryContainer, spec, label = "primaryContainer").value,
-        onPrimaryContainer = animateColorAsState(target.onPrimaryContainer, spec, label = "onPrimaryContainer").value,
-        secondary = animateColorAsState(target.secondary, spec, label = "secondary").value,
-        onSecondary = animateColorAsState(target.onSecondary, spec, label = "onSecondary").value,
-        secondaryContainer = animateColorAsState(target.secondaryContainer, spec, label = "secondaryContainer").value,
-        onSecondaryContainer = animateColorAsState(target.onSecondaryContainer, spec, label = "onSecondaryContainer").value,
-        background = animateColorAsState(target.background, spec, label = "background").value,
-        onBackground = animateColorAsState(target.onBackground, spec, label = "onBackground").value,
-        surface = animateColorAsState(target.surface, spec, label = "surface").value,
-        onSurface = animateColorAsState(target.onSurface, spec, label = "onSurface").value,
-        surfaceVariant = animateColorAsState(target.surfaceVariant, spec, label = "surfaceVariant").value,
-        onSurfaceVariant = animateColorAsState(target.onSurfaceVariant, spec, label = "onSurfaceVariant").value,
-        surfaceContainerLowest = animateColorAsState(target.surfaceContainerLowest, spec, label = "surfaceContainerLowest").value,
-        surfaceContainerLow = animateColorAsState(target.surfaceContainerLow, spec, label = "surfaceContainerLow").value,
-        surfaceContainer = animateColorAsState(target.surfaceContainer, spec, label = "surfaceContainer").value,
-        surfaceContainerHigh = animateColorAsState(target.surfaceContainerHigh, spec, label = "surfaceContainerHigh").value,
-        surfaceContainerHighest = animateColorAsState(target.surfaceContainerHighest, spec, label = "surfaceContainerHighest").value,
-        outline = animateColorAsState(target.outline, spec, label = "outline").value,
-        outlineVariant = animateColorAsState(target.outlineVariant, spec, label = "outlineVariant").value,
-        error = animateColorAsState(target.error, spec, label = "error").value,
-        onError = animateColorAsState(target.onError, spec, label = "onError").value,
-        errorContainer = animateColorAsState(target.errorContainer, spec, label = "errorContainer").value,
-        onErrorContainer = animateColorAsState(target.onErrorContainer, spec, label = "onErrorContainer").value
+}
+
+private fun lerpExtendedColors(
+    from: VaultExtendedColors,
+    to: VaultExtendedColors,
+    fraction: Float
+): VaultExtendedColors {
+    val t = fraction.coerceIn(0f, 1f)
+    if (t <= 0f) return from
+    if (t >= 1f) return to
+    return to.copy(
+        backgroundSecondary = androidx.compose.ui.graphics.lerp(from.backgroundSecondary, to.backgroundSecondary, t),
+        surfaceElevated = androidx.compose.ui.graphics.lerp(from.surfaceElevated, to.surfaceElevated, t),
+        secondaryAccent = androidx.compose.ui.graphics.lerp(from.secondaryAccent, to.secondaryAccent, t),
+        textMuted = androidx.compose.ui.graphics.lerp(from.textMuted, to.textMuted, t),
+        border = androidx.compose.ui.graphics.lerp(from.border, to.border, t),
+        borderSubtle = androidx.compose.ui.graphics.lerp(from.borderSubtle, to.borderSubtle, t),
+        success = androidx.compose.ui.graphics.lerp(from.success, to.success, t),
+        warning = androidx.compose.ui.graphics.lerp(from.warning, to.warning, t),
+        error = androidx.compose.ui.graphics.lerp(from.error, to.error, t),
+        glassFill = androidx.compose.ui.graphics.lerp(from.glassFill, to.glassFill, t),
+        glassFillElevated = androidx.compose.ui.graphics.lerp(from.glassFillElevated, to.glassFillElevated, t),
+        glassBorder = androidx.compose.ui.graphics.lerp(from.glassBorder, to.glassBorder, t),
+        glowPrimary = androidx.compose.ui.graphics.lerp(from.glowPrimary, to.glowPrimary, t),
+        glowSecondary = androidx.compose.ui.graphics.lerp(from.glowSecondary, to.glowSecondary, t),
+        accentSoftContainer = androidx.compose.ui.graphics.lerp(from.accentSoftContainer, to.accentSoftContainer, t),
+        viewerBackdrop = androidx.compose.ui.graphics.lerp(from.viewerBackdrop, to.viewerBackdrop, t)
     )
 }
 
@@ -193,38 +218,41 @@ fun KeyStackTheme(
         }
     }
 
-    val targetScheme = if (useDark) MidnightLuxeColorScheme else SoftLuxeColorScheme
-    val animatedScheme = animateVaultColorScheme(targetScheme, reducedMotion)
-    val baseExtended = if (useDark) DarkVaultExtendedColors else LightVaultExtendedColors
-    val spec = tween<Color>(
-        durationMillis = if (reducedMotion) 0 else VaultMotion.ThemeSwitch,
-        easing = VaultMotion.EmphasizedDecel
-    )
-    val animatedExtended = baseExtended.copy(
-        backgroundSecondary = animateColorAsState(baseExtended.backgroundSecondary, spec, label = "bgSec").value,
-        surfaceElevated = animateColorAsState(baseExtended.surfaceElevated, spec, label = "surfElev").value,
-        secondaryAccent = animateColorAsState(baseExtended.secondaryAccent, spec, label = "secAcc").value,
-        textMuted = animateColorAsState(baseExtended.textMuted, spec, label = "txtMuted").value,
-        border = animateColorAsState(baseExtended.border, spec, label = "border").value,
-        borderSubtle = animateColorAsState(baseExtended.borderSubtle, spec, label = "borderSubtle").value,
-        success = animateColorAsState(baseExtended.success, spec, label = "success").value,
-        warning = animateColorAsState(baseExtended.warning, spec, label = "warning").value,
-        error = animateColorAsState(baseExtended.error, spec, label = "extError").value,
-        glassFill = animateColorAsState(baseExtended.glassFill, spec, label = "glassFill").value,
-        glassFillElevated = animateColorAsState(baseExtended.glassFillElevated, spec, label = "glassFillElev").value,
-        glassBorder = animateColorAsState(baseExtended.glassBorder, spec, label = "glassBorder").value,
-        glowPrimary = animateColorAsState(baseExtended.glowPrimary, spec, label = "glowPrimary").value,
-        glowSecondary = animateColorAsState(baseExtended.glowSecondary, spec, label = "glowSecondary").value,
-        accentSoftContainer = animateColorAsState(baseExtended.accentSoftContainer, spec, label = "accentSoft").value,
-        viewerBackdrop = animateColorAsState(baseExtended.viewerBackdrop, spec, label = "viewerBackdrop").value
-    )
+    // Single Animatable drives theme crossfades (replacing 41 separate root animateColorAsState slots).
+    val darkProgress = remember { androidx.compose.animation.core.Animatable(if (useDark) 1f else 0f) }
+    val targetProgress = if (useDark) 1f else 0f
+    androidx.compose.runtime.LaunchedEffect(useDark, reducedMotion) {
+        if (reducedMotion) {
+            darkProgress.snapTo(targetProgress)
+        } else if (darkProgress.value != targetProgress) {
+            darkProgress.animateTo(
+                targetValue = targetProgress,
+                animationSpec = tween(
+                    durationMillis = VaultMotion.ThemeSwitch,
+                    easing = VaultMotion.EmphasizedDecel
+                )
+            )
+        }
+    }
+
+    val progress = darkProgress.value
+    val activeScheme = when {
+        progress <= 0f -> SoftLuxeColorScheme
+        progress >= 1f -> MidnightLuxeColorScheme
+        else -> lerpColorScheme(SoftLuxeColorScheme, MidnightLuxeColorScheme, progress)
+    }
+    val activeExtended = when {
+        progress <= 0f -> LightVaultExtendedColors
+        progress >= 1f -> DarkVaultExtendedColors
+        else -> lerpExtendedColors(LightVaultExtendedColors, DarkVaultExtendedColors, progress)
+    }
 
     CompositionLocalProvider(
-        LocalVaultExtendedColors provides animatedExtended,
+        LocalVaultExtendedColors provides activeExtended,
         LocalReducedMotion provides reducedMotion
     ) {
         MaterialTheme(
-            colorScheme = animatedScheme,
+            colorScheme = activeScheme,
             typography = KeyStackTypography,
             shapes = KeyStackMaterialShapes,
             content = content

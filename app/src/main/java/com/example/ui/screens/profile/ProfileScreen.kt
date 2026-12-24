@@ -1,6 +1,12 @@
 package com.example.ui.screens.profile
 
+import android.graphics.Bitmap
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -125,6 +131,9 @@ fun ProfileScreen(
     onAccountSettingsClick: () -> Unit = {},
     onAccountSignInClick: () -> Unit = {},
     onAccountSignOutClick: () -> Unit = {},
+    onUpdatePhotoFromUri: (Uri, (Boolean, String) -> Unit) -> Unit = { _, cb -> cb(false, "Unavailable.") },
+    onUpdatePhotoFromBitmap: (Bitmap, (Boolean, String) -> Unit) -> Unit = { _, cb -> cb(false, "Unavailable.") },
+    onRemovePhoto: ((Boolean, String) -> Unit) -> Unit = { cb -> cb(false, "Unavailable.") },
     onOpenThemeSelector: () -> Unit,
     onAddDocumentClick: () -> Unit,
     onAddCredentialClick: () -> Unit,
@@ -139,7 +148,24 @@ fun ProfileScreen(
     var showAutoLockSheet by rememberSaveable { mutableStateOf(false) }
     var showRegenerateDialog by rememberSaveable { mutableStateOf(false) }
     var showSignOutAccountDialog by rememberSaveable { mutableStateOf(false) }
+    var showPhotoOptionsDialog by rememberSaveable { mutableStateOf(false) }
     var securityFeedback by remember { mutableStateOf<String?>(null) }
+
+    val hasProfilePhoto = profileState.photoUri != null || profileState.cameraPreviewBitmap != null
+    val photoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            onUpdatePhotoFromUri(uri) { _, message -> securityFeedback = message }
+        }
+    }
+    val cameraLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicturePreview()
+    ) { bitmap ->
+        if (bitmap != null) {
+            onUpdatePhotoFromBitmap(bitmap) { _, message -> securityFeedback = message }
+        }
+    }
 
     val biometricAvailability = remember(context) { BiometricKeyHelper.checkAvailability(context) }
     val activeProfile = profiles.firstOrNull { it.profileId == activeProfileId }
@@ -230,7 +256,12 @@ fun ProfileScreen(
                                 photoUri = profileState.photoUri,
                                 cameraBitmap = profileState.cameraPreviewBitmap,
                                 initials = initials,
-                                size = 72.dp
+                                size = 72.dp,
+                                modifier = Modifier
+                                    .clickable(onClickLabel = "Update profile photo") {
+                                        showPhotoOptionsDialog = true
+                                    }
+                                    .testTag("profile_avatar_edit_button")
                             )
                             Spacer(modifier = Modifier.width(16.dp))
                             Column(modifier = Modifier.weight(1f)) {
@@ -626,6 +657,64 @@ fun ProfileScreen(
             },
             confirmButton = {
                 TextButton(onClick = { showAboutDialog = false }) { Text("Close") }
+            }
+        )
+    }
+
+    if (showPhotoOptionsDialog) {
+        AlertDialog(
+            onDismissRequest = { showPhotoOptionsDialog = false },
+            containerColor = MaterialTheme.colorScheme.surface,
+            title = { Text("Profile Photo") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(VaultSpacing.Xs)) {
+                    Text(
+                        text = "Photos are resized and encrypted locally inside this profile's private vault.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(VaultSpacing.Xs))
+                    TextButton(
+                        onClick = {
+                            showPhotoOptionsDialog = false
+                            photoPickerLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("profile_pick_photo_button")
+                    ) {
+                        Text("Choose from Gallery")
+                    }
+                    TextButton(
+                        onClick = {
+                            showPhotoOptionsDialog = false
+                            cameraLauncher.launch(null)
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("profile_capture_photo_button")
+                    ) {
+                        Text("Take Photo")
+                    }
+                    if (hasProfilePhoto) {
+                        TextButton(
+                            onClick = {
+                                showPhotoOptionsDialog = false
+                                onRemovePhoto { _, message -> securityFeedback = message }
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("profile_remove_photo_button")
+                        ) {
+                            Text("Remove Photo", color = VaultTheme.colors.error)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showPhotoOptionsDialog = false }) { Text("Cancel") }
             }
         )
     }

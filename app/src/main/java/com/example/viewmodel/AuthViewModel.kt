@@ -18,12 +18,33 @@ import com.example.auth.SupabaseAuthConfig
 import com.example.domain.validation.FormValidators
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+
+/**
+ * Single-consumption navigation events emitted by [AuthViewModel].
+ * Prevents composable-captured async callbacks from replaying or firing after the user left.
+ */
+sealed interface AuthNavEvent {
+    data class NavigateToOtpVerification(val flowToken: Long) : AuthNavEvent
+    data class NavigateToEmailChangeOtp(val flowToken: Long) : AuthNavEvent
+    data class OtpVerified(
+        val user: AuthAccountUser,
+        val mode: AuthOtpMode,
+        val flowToken: Long
+    ) : AuthNavEvent
+    data class EmailChangeVerified(
+        val user: AuthAccountUser,
+        val flowToken: Long
+    ) : AuthNavEvent
+}
 
 data class AuthUiState(
     val isConfigured: Boolean = false,
@@ -102,6 +123,9 @@ class AuthViewModel(
     )
     val uiState: StateFlow<AuthUiState> = _uiState.asStateFlow()
 
+    private val _navEvents = Channel<AuthNavEvent>(Channel.BUFFERED)
+    val navEvents: Flow<AuthNavEvent> = _navEvents.receiveAsFlow()
+
     private var countdownJob: Job? = null
     private var emailChangeCountdownJob: Job? = null
     private var otpRequestJob: Job? = null
@@ -109,14 +133,22 @@ class AuthViewModel(
     private var emailChangeRequestJob: Job? = null
     private var emailChangeVerifyJob: Job? = null
 
+    private var otpFlowGeneration: Long = 0L
+    private var emailChangeFlowGeneration: Long = 0L
+    private var sessionRestoreGeneration: Long = 0L
+
     fun startFlow(mode: AuthOtpMode) {
+        otpFlowGeneration++
         countdownJob?.cancel()
+        otpRequestJob?.cancel()
+        otpVerifyJob?.cancel()
         _uiState.update {
             it.copy(
                 activeMode = mode,
                 isConfigured = authRepository.isConfigured,
                 emailError = null,
                 termsError = null,
+                emailLoading = false,
                 emailBanner = null,
                 otpCode = "",
                 otpError = null,
@@ -190,6 +222,7 @@ class AuthViewModel(
             return
         }
 
+        val requestGen = ++otpFlowGeneration
         otpRequestJob = viewModelScope.launch {
             val masked = SupabaseAuthConfig.maskEmail(trimmedEmail)
             _uiState.update {
@@ -211,6 +244,7 @@ class AuthViewModel(
                     )
                 ) {
                     is AuthResult.Success -> {
+                        if (requestGen != otpFlowGeneration) return@launch
                         _uiState.update {
                             it.copy(
                                 emailLoading = false,
@@ -230,9 +264,11 @@ class AuthViewModel(
                             )
                         }
                         startResendCountdown(result.value.cooldownSeconds)
+                        _navEvents.trySend(AuthNavEvent.NavigateToOtpVerification(requestGen))
                         onDispatched()
                     }
                     is AuthResult.Failure -> {
+                        if (requestGen != otpFlowGeneration) return@launch
                         val kind = when (result.error.kind) {
                             AuthErrorKind.NOT_CONFIGURED -> IntegrationBannerKind.INFO
                             AuthErrorKind.DELIVERY_UNCERTAIN -> IntegrationBannerKind.WARNING
@@ -278,6 +314,7 @@ class AuthViewModel(
                         }
                         if (isUncertain) {
                             // Never auto-retry; move straight to OTP entry so any delivered code can be verified.
+                            _navEvents.trySend(AuthNavEvent.NavigateToOtpVerification(requestGen))
                             onDispatched()
                         }
                     }
@@ -288,7 +325,7 @@ class AuthViewModel(
         }
     }
 
-    fun verifyOtpCode(onVerified: (AuthAccountUser, AuthOtpMode) -> Unit) {
+    fun verifyOtpCode(onVerified: (AuthAccountUser, AuthOtpMode) -> Unit = { _, _ -> }) {
         val current = _uiState.value
         if (current.otpLoading || otpVerifyJob?.isActive == true) return
 
@@ -306,6 +343,7 @@ class AuthViewModel(
         val email = current.email.trim()
         val code = current.otpCode
         val mode = current.activeMode
+        val verifyGen = otpFlowGeneration
 
         otpVerifyJob = viewModelScope.launch {
             val wasDeliveryUncertain = current.isOtpDeliveryUncertain
@@ -326,7 +364,10 @@ class AuthViewModel(
             try {
                 when (val result = authRepository.verifyOtp(email = email, code = code, mode = mode)) {
                     is AuthResult.Success -> {
+                        if (verifyGen != otpFlowGeneration) return@launch
                         countdownJob?.cancel()
+                        // Invalidate any in-flight restoreSession() so it cannot overwrite the fresh session.
+                        sessionRestoreGeneration++
                         // Clear raw OTP from memory immediately after verification completes.
                         _uiState.update {
                             it.copy(
@@ -343,9 +384,11 @@ class AuthViewModel(
                                 networkNotice = null
                             )
                         }
+                        _navEvents.trySend(AuthNavEvent.OtpVerified(result.value, mode, verifyGen))
                         onVerified(result.value, mode)
                     }
                     is AuthResult.Failure -> {
+                        if (verifyGen != otpFlowGeneration) return@launch
                         val isExpired = result.error.kind == AuthErrorKind.EXPIRED_OTP
                         _uiState.update {
                             it.copy(
@@ -386,6 +429,7 @@ class AuthViewModel(
         }
         val mode = current.activeMode
         val masked = SupabaseAuthConfig.maskEmail(email)
+        val resendGen = otpFlowGeneration
         otpRequestJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
@@ -404,6 +448,7 @@ class AuthViewModel(
                     )
                 ) {
                     is AuthResult.Success -> {
+                        if (resendGen != otpFlowGeneration) return@launch
                         _uiState.update {
                             it.copy(
                                 otpLoading = false,
@@ -422,6 +467,7 @@ class AuthViewModel(
                         startResendCountdown(result.value.cooldownSeconds)
                     }
                     is AuthResult.Failure -> {
+                        if (resendGen != otpFlowGeneration) return@launch
                         val kind = when (result.error.kind) {
                             AuthErrorKind.NOT_CONFIGURED -> IntegrationBannerKind.INFO
                             AuthErrorKind.DELIVERY_UNCERTAIN -> IntegrationBannerKind.WARNING
@@ -463,11 +509,19 @@ class AuthViewModel(
     }
 
     fun restoreSession() {
+        val currentSession = _uiState.value.sessionState
+        // Avoid clobbering an already-authenticated session established during this VM lifetime.
+        if (currentSession is AccountSessionState.Authenticated && !currentSession.isOffline) return
+        val restoreGen = ++sessionRestoreGeneration
         viewModelScope.launch {
-            _uiState.update { it.copy(sessionState = AccountSessionState.Restoring) }
+            _uiState.update {
+                if (it.sessionState is AccountSessionState.Authenticated) it
+                else it.copy(sessionState = AccountSessionState.Restoring)
+            }
             try {
                 when (val result = authRepository.restoreSession()) {
                     is SessionRestoreResult.Restored -> {
+                        if (restoreGen != sessionRestoreGeneration) return@launch
                         _uiState.update {
                             it.copy(
                                 sessionState = AccountSessionState.Authenticated(
@@ -479,6 +533,7 @@ class AuthViewModel(
                         }
                     }
                     is SessionRestoreResult.UnavailableOffline -> {
+                        if (restoreGen != sessionRestoreGeneration) return@launch
                         _uiState.update {
                             it.copy(
                                 sessionState = AccountSessionState.Authenticated(
@@ -491,6 +546,7 @@ class AuthViewModel(
                         }
                     }
                     is SessionRestoreResult.Expired -> {
+                        if (restoreGen != sessionRestoreGeneration) return@launch
                         _uiState.update {
                             it.copy(
                                 sessionState = AccountSessionState.SessionExpired(result.error.message),
@@ -499,6 +555,7 @@ class AuthViewModel(
                         }
                     }
                     SessionRestoreResult.NoSession -> {
+                        if (restoreGen != sessionRestoreGeneration) return@launch
                         _uiState.update {
                             it.copy(
                                 sessionState = AccountSessionState.SignedOut,
@@ -514,9 +571,11 @@ class AuthViewModel(
     }
 
     fun refreshSessionIfNeeded() {
+        val refreshGen = ++sessionRestoreGeneration
         viewModelScope.launch {
             when (val result = authRepository.refreshSession()) {
                 is AuthResult.Success -> {
+                    if (refreshGen != sessionRestoreGeneration) return@launch
                     _uiState.update {
                         it.copy(
                             sessionState = AccountSessionState.Authenticated(
@@ -528,6 +587,7 @@ class AuthViewModel(
                     }
                 }
                 is AuthResult.Failure -> {
+                    if (refreshGen != sessionRestoreGeneration) return@launch
                     if (result.error.kind == AuthErrorKind.NETWORK_UNAVAILABLE ||
                         result.error.kind == AuthErrorKind.SERVICE_UNAVAILABLE
                     ) {
@@ -547,6 +607,9 @@ class AuthViewModel(
 
     fun signOut(onSignedOut: () -> Unit = {}) {
         if (_uiState.value.signOutLoading) return
+        otpFlowGeneration++
+        emailChangeFlowGeneration++
+        sessionRestoreGeneration++
         viewModelScope.launch {
             _uiState.update { it.copy(signOutLoading = true) }
             countdownJob?.cancel()
@@ -585,9 +648,12 @@ class AuthViewModel(
     }
 
     fun changeEmail() {
+        otpFlowGeneration++
+        otpRequestJob?.cancel()
         otpVerifyJob?.cancel()
         _uiState.update {
             it.copy(
+                emailLoading = false,
                 otpCode = "",
                 otpError = null,
                 otpBanner = null,
@@ -598,9 +664,13 @@ class AuthViewModel(
     }
 
     fun clearOtp() {
+        otpFlowGeneration++
         countdownJob?.cancel()
+        otpRequestJob?.cancel()
+        otpVerifyJob?.cancel()
         _uiState.update {
             it.copy(
+                emailLoading = false,
                 otpCode = "",
                 otpError = null,
                 otpBanner = null,
@@ -739,6 +809,7 @@ class AuthViewModel(
             return
         }
 
+        val changeGen = ++emailChangeFlowGeneration
         emailChangeRequestJob = viewModelScope.launch {
             val masked = SupabaseAuthConfig.maskEmail(trimmed)
             _uiState.update {
@@ -753,6 +824,7 @@ class AuthViewModel(
             try {
                 when (val result = authRepository.requestEmailChange(trimmed)) {
                     is AuthResult.Success -> {
+                        if (changeGen != emailChangeFlowGeneration) return@launch
                         _uiState.update {
                             it.copy(
                                 emailChangeLoading = false,
@@ -771,9 +843,11 @@ class AuthViewModel(
                             )
                         }
                         startEmailChangeCountdown(result.value.cooldownSeconds)
+                        _navEvents.trySend(AuthNavEvent.NavigateToEmailChangeOtp(changeGen))
                         onDispatched()
                     }
                     is AuthResult.Failure -> {
+                        if (changeGen != emailChangeFlowGeneration) return@launch
                         val kind = when (result.error.kind) {
                             AuthErrorKind.NOT_CONFIGURED -> IntegrationBannerKind.INFO
                             AuthErrorKind.DELIVERY_UNCERTAIN -> IntegrationBannerKind.WARNING
@@ -816,6 +890,7 @@ class AuthViewModel(
                             )
                         }
                         if (isUncertain) {
+                            _navEvents.trySend(AuthNavEvent.NavigateToEmailChangeOtp(changeGen))
                             onDispatched()
                         }
                     }
@@ -838,6 +913,7 @@ class AuthViewModel(
             return
         }
         val masked = SupabaseAuthConfig.maskEmail(trimmed)
+        val resendGen = emailChangeFlowGeneration
         emailChangeRequestJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
@@ -850,6 +926,7 @@ class AuthViewModel(
             try {
                 when (val result = authRepository.requestEmailChange(trimmed)) {
                     is AuthResult.Success -> {
+                        if (resendGen != emailChangeFlowGeneration) return@launch
                         _uiState.update {
                             it.copy(
                                 emailChangeOtpLoading = false,
@@ -868,6 +945,7 @@ class AuthViewModel(
                         startEmailChangeCountdown(result.value.cooldownSeconds)
                     }
                     is AuthResult.Failure -> {
+                        if (resendGen != emailChangeFlowGeneration) return@launch
                         val kind = when (result.error.kind) {
                             AuthErrorKind.NOT_CONFIGURED -> IntegrationBannerKind.INFO
                             AuthErrorKind.DELIVERY_UNCERTAIN -> IntegrationBannerKind.WARNING
@@ -924,6 +1002,7 @@ class AuthViewModel(
 
         val pendingEmail = current.pendingEmailChange.trim()
         val code = current.emailChangeOtpCode
+        val verifyGen = emailChangeFlowGeneration
         emailChangeVerifyJob = viewModelScope.launch {
             val wasDeliveryUncertain = current.isEmailChangeDeliveryUncertain
             val preservedUncertaintyBanner = if (wasDeliveryUncertain) {
@@ -942,7 +1021,9 @@ class AuthViewModel(
             try {
                 when (val result = authRepository.verifyEmailChangeOtp(pendingEmail, code)) {
                     is AuthResult.Success -> {
+                        if (verifyGen != emailChangeFlowGeneration) return@launch
                         emailChangeCountdownJob?.cancel()
+                        sessionRestoreGeneration++
                         _uiState.update {
                             it.copy(
                                 sessionState = AccountSessionState.Authenticated(
@@ -966,9 +1047,11 @@ class AuthViewModel(
                                 emailChangeDeliveryState = OtpDeliveryState.Authenticated(result.value)
                             )
                         }
+                        _navEvents.trySend(AuthNavEvent.EmailChangeVerified(result.value, verifyGen))
                         onVerified(result.value)
                     }
                     is AuthResult.Failure -> {
+                        if (verifyGen != emailChangeFlowGeneration) return@launch
                         val isExpired = result.error.kind == AuthErrorKind.EXPIRED_OTP
                         _uiState.update {
                             it.copy(
@@ -992,6 +1075,7 @@ class AuthViewModel(
     }
 
     fun clearEmailChangeState() {
+        emailChangeFlowGeneration++
         emailChangeCountdownJob?.cancel()
         emailChangeRequestJob?.cancel()
         emailChangeVerifyJob?.cancel()

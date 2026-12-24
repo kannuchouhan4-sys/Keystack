@@ -41,18 +41,18 @@ import com.example.navigation.AppRoutes
  * - Never blocks security gating, encryption, decryption, or back navigation.
  */
 object VaultMotion {
-    const val Micro = 160
-    const val Quick = 220
-    const val Standard = 320
-    const val ThemeSwitch = 380
-    const val NavEnter = 480
-    const val NavExit = 380
-    const val TabDuration = 400
-    const val ModalEnter = 460
-    const val ModalExit = 360
-    const val ViewerEnter = 440
+    const val Micro = 140
+    const val Quick = 190
+    const val Standard = 260
+    const val ThemeSwitch = 350
+    const val NavEnter = 360
+    const val NavExit = 350
+    const val TabDuration = 350
+    const val ModalEnter = 360
+    const val ModalExit = 350
+    const val ViewerEnter = 360
     const val ViewerExit = 350
-    const val SplashExit = 500
+    const val SplashExit = 380
 
     val EmphasizedDecel = CubicBezierEasing(0.22f, 0.61f, 0.36f, 1.0f)
     val StandardEase = FastOutSlowInEasing
@@ -297,38 +297,26 @@ object VaultMotion {
 
     fun forwardEnter(reducedMotion: Boolean): EnterTransition {
         if (reducedMotion) return EnterTransition.None
-        return fadeIn(tween(NavEnter, easing = EmphasizedDecel)) +
-            slideInHorizontally(tween(NavEnter, easing = EmphasizedDecel)) { (it * 0.22f).toInt() } +
-            scaleIn(
-                animationSpec = tween(NavEnter, easing = EmphasizedDecel),
-                initialScale = 0.985f
-            )
+        return fadeIn(tween(Quick + 60, easing = EmphasizedDecel)) +
+            slideInHorizontally(tween(NavEnter, easing = EmphasizedDecel)) { (it * 0.10f).toInt() }
     }
 
     fun forwardExit(reducedMotion: Boolean): ExitTransition {
         if (reducedMotion) return ExitTransition.None
-        return fadeOut(tween(NavExit, easing = StandardEase)) +
-            slideOutHorizontally(tween(NavExit, easing = StandardEase)) { (-it * 0.08f).toInt() } +
-            scaleOut(
-                animationSpec = tween(NavExit, easing = StandardEase),
-                targetScale = 0.98f
-            )
+        return fadeOut(tween(Quick, easing = StandardEase)) +
+            slideOutHorizontally(tween(NavExit, easing = StandardEase)) { (-it * 0.04f).toInt() }
     }
 
     fun popEnter(reducedMotion: Boolean): EnterTransition {
         if (reducedMotion) return EnterTransition.None
-        return fadeIn(tween(NavExit + 40, easing = EmphasizedDecel)) +
-            slideInHorizontally(tween(NavExit + 40, easing = EmphasizedDecel)) { (-it * 0.08f).toInt() } +
-            scaleIn(
-                animationSpec = tween(NavExit + 40, easing = EmphasizedDecel),
-                initialScale = 0.98f
-            )
+        return fadeIn(tween(Quick + 50, easing = EmphasizedDecel)) +
+            slideInHorizontally(tween(NavExit, easing = EmphasizedDecel)) { (-it * 0.05f).toInt() }
     }
 
     fun popExit(reducedMotion: Boolean): ExitTransition {
         if (reducedMotion) return ExitTransition.None
-        return fadeOut(tween(NavExit, easing = StandardEase)) +
-            slideOutHorizontally(tween(NavExit, easing = StandardEase)) { (it * 0.20f).toInt() }
+        return fadeOut(tween(Quick, easing = StandardEase)) +
+            slideOutHorizontally(tween(NavExit, easing = StandardEase)) { (it * 0.10f).toInt() }
     }
 
     // ---- Primary Tab Switching (Dashboard <-> Credentials <-> Profile) ----
@@ -341,14 +329,12 @@ object VaultMotion {
         if (reducedMotion) return EnterTransition.None
         val direction = tabDirection(fromRoute, toRoute)
         return if (direction == 0) {
-            fadeIn(tween(TabDuration, easing = EmphasizedDecel)) +
-                scaleIn(tween(TabDuration, easing = EmphasizedDecel), initialScale = 0.98f)
+            fadeIn(tween(Quick + 40, easing = EmphasizedDecel))
         } else {
-            fadeIn(tween(TabDuration, easing = EmphasizedDecel)) +
+            fadeIn(tween(Quick + 40, easing = EmphasizedDecel)) +
                 slideInHorizontally(tween(TabDuration, easing = EmphasizedDecel)) {
-                    direction * (it * 0.07f).toInt()
-                } +
-                scaleIn(tween(TabDuration, easing = EmphasizedDecel), initialScale = 0.985f)
+                    direction * (it * 0.04f).toInt()
+                }
         }
     }
 
@@ -360,11 +346,11 @@ object VaultMotion {
         if (reducedMotion) return ExitTransition.None
         val direction = tabDirection(fromRoute, toRoute)
         return if (direction == 0) {
-            forwardExit(reducedMotion = false)
+            fadeOut(tween(Micro + 40, easing = StandardEase))
         } else {
-            fadeOut(tween(Quick + 40, easing = StandardEase)) +
+            fadeOut(tween(Micro + 40, easing = StandardEase)) +
                 slideOutHorizontally(tween(TabDuration, easing = StandardEase)) {
-                    -direction * (it * 0.05f).toInt()
+                    -direction * (it * 0.03f).toInt()
                 }
         }
     }
@@ -373,107 +359,97 @@ object VaultMotion {
 
     fun authEnter(reducedMotion: Boolean): EnterTransition {
         if (reducedMotion) return EnterTransition.None
-        return fadeIn(tween(NavEnter, easing = EmphasizedDecel)) +
-            slideInVertically(tween(NavEnter, easing = EmphasizedDecel)) { (it * 0.055f).toInt() } +
-            scaleIn(tween(NavEnter, easing = EmphasizedDecel), initialScale = 0.975f)
+        return fadeIn(tween(Quick + 60, easing = EmphasizedDecel)) +
+            slideInVertically(tween(NavEnter, easing = EmphasizedDecel)) { (it * 0.035f).toInt() }
     }
 
     fun authExit(reducedMotion: Boolean): ExitTransition {
         if (reducedMotion) return ExitTransition.None
-        return fadeOut(tween(NavExit, easing = StandardEase)) +
-            scaleOut(tween(NavExit, easing = StandardEase), targetScale = 0.975f)
+        return fadeOut(tween(Quick, easing = StandardEase))
     }
 
     fun authPopEnter(reducedMotion: Boolean): EnterTransition {
         if (reducedMotion) return EnterTransition.None
-        return fadeIn(tween(Standard + 40, easing = EmphasizedDecel)) +
-            scaleIn(tween(Standard + 40, easing = EmphasizedDecel), initialScale = 0.98f)
+        return fadeIn(tween(Quick + 40, easing = EmphasizedDecel))
     }
 
     fun authPopExit(reducedMotion: Boolean): ExitTransition {
         if (reducedMotion) return ExitTransition.None
-        return fadeOut(tween(NavExit, easing = StandardEase)) +
-            slideOutVertically(tween(NavExit, easing = StandardEase)) { (it * 0.05f).toInt() }
+        return fadeOut(tween(Quick, easing = StandardEase)) +
+            slideOutVertically(tween(NavExit, easing = StandardEase)) { (it * 0.035f).toInt() }
     }
 
     // ---- Modal / Creation Sheets (Add Document, Add/Edit Credential, Backup, Email Change) ----
 
     fun modalEnter(reducedMotion: Boolean): EnterTransition {
         if (reducedMotion) return EnterTransition.None
-        return fadeIn(tween(ModalEnter, easing = EmphasizedDecel)) +
-            slideInVertically(tween(ModalEnter, easing = EmphasizedDecel)) { (it * 0.12f).toInt() } +
-            scaleIn(tween(ModalEnter, easing = EmphasizedDecel), initialScale = 0.965f)
+        return fadeIn(tween(Quick + 60, easing = EmphasizedDecel)) +
+            slideInVertically(tween(ModalEnter, easing = EmphasizedDecel)) { (it * 0.08f).toInt() }
     }
 
     fun modalExit(reducedMotion: Boolean): ExitTransition {
         if (reducedMotion) return ExitTransition.None
-        return fadeOut(tween(ModalExit, easing = StandardEase)) +
-            scaleOut(tween(ModalExit, easing = StandardEase), targetScale = 0.98f)
+        return fadeOut(tween(Quick, easing = StandardEase))
     }
 
     fun modalPopEnter(reducedMotion: Boolean): EnterTransition {
         if (reducedMotion) return EnterTransition.None
-        return fadeIn(tween(ModalExit + 40, easing = EmphasizedDecel)) +
-            scaleIn(tween(ModalExit + 40, easing = EmphasizedDecel), initialScale = 0.985f)
+        return fadeIn(tween(Quick + 40, easing = EmphasizedDecel))
     }
 
     fun modalPopExit(reducedMotion: Boolean): ExitTransition {
         if (reducedMotion) return ExitTransition.None
-        return fadeOut(tween(ModalExit, easing = StandardEase)) +
-            slideOutVertically(tween(ModalExit, easing = StandardEase)) { (it * 0.12f).toInt() } +
-            scaleOut(tween(ModalExit, easing = StandardEase), targetScale = 0.97f)
+        return fadeOut(tween(Quick, easing = StandardEase)) +
+            slideOutVertically(tween(ModalExit, easing = StandardEase)) { (it * 0.08f).toInt() }
     }
 
     // ---- Secure Document Viewer (Zoom-Fade) ----
 
     fun viewerEnter(reducedMotion: Boolean): EnterTransition {
         if (reducedMotion) return EnterTransition.None
-        return fadeIn(tween(ViewerEnter, easing = EmphasizedDecel)) +
-            scaleIn(tween(ViewerEnter, easing = EmphasizedDecel), initialScale = 0.93f)
+        return fadeIn(tween(Quick + 60, easing = EmphasizedDecel)) +
+            scaleIn(tween(ViewerEnter, easing = EmphasizedDecel), initialScale = 0.96f)
     }
 
     fun viewerExit(reducedMotion: Boolean): ExitTransition {
         if (reducedMotion) return ExitTransition.None
-        return fadeOut(tween(ViewerExit, easing = StandardEase))
+        return fadeOut(tween(Quick, easing = StandardEase))
     }
 
     fun viewerPopEnter(reducedMotion: Boolean): EnterTransition {
         if (reducedMotion) return EnterTransition.None
-        return fadeIn(tween(ViewerExit + 40, easing = EmphasizedDecel))
+        return fadeIn(tween(Quick + 40, easing = EmphasizedDecel))
     }
 
     fun viewerPopExit(reducedMotion: Boolean): ExitTransition {
         if (reducedMotion) return ExitTransition.None
-        return fadeOut(tween(ViewerExit, easing = StandardEase)) +
-            scaleOut(tween(ViewerExit, easing = StandardEase), targetScale = 0.94f)
+        return fadeOut(tween(Quick, easing = StandardEase)) +
+            scaleOut(tween(ViewerExit, easing = StandardEase), targetScale = 0.97f)
     }
 
     // ---- Profile Switching (Identity Crossfade) ----
 
     fun profileSwitchEnter(reducedMotion: Boolean): EnterTransition {
         if (reducedMotion) return EnterTransition.None
-        return fadeIn(tween(NavEnter, easing = EmphasizedDecel)) +
-            scaleIn(tween(NavEnter, easing = EmphasizedDecel), initialScale = 0.96f)
+        return fadeIn(tween(Quick + 60, easing = EmphasizedDecel)) +
+            scaleIn(tween(NavEnter, easing = EmphasizedDecel), initialScale = 0.975f)
     }
 
     fun profileSwitchExit(reducedMotion: Boolean): ExitTransition {
         if (reducedMotion) return ExitTransition.None
-        return fadeOut(tween(NavExit, easing = StandardEase)) +
-            scaleOut(tween(NavExit, easing = StandardEase), targetScale = 0.97f)
+        return fadeOut(tween(Quick, easing = StandardEase))
     }
 
     // ---- Splash / Welcome ----
 
     fun splashExit(reducedMotion: Boolean): ExitTransition {
         if (reducedMotion) return ExitTransition.None
-        return fadeOut(tween(SplashExit, easing = StandardEase)) +
-            scaleOut(tween(SplashExit, easing = StandardEase), targetScale = 1.03f)
+        return fadeOut(tween(SplashExit, easing = StandardEase))
     }
 
     fun welcomeEnter(reducedMotion: Boolean): EnterTransition {
         if (reducedMotion) return EnterTransition.None
-        return fadeIn(tween(SplashExit + 80, easing = EmphasizedDecel)) +
-            scaleIn(tween(SplashExit + 80, easing = EmphasizedDecel), initialScale = 0.98f)
+        return fadeIn(tween(SplashExit, easing = EmphasizedDecel))
     }
 
     // ---- Inline Banners & Section Helpers ----
